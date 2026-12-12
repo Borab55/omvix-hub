@@ -6,7 +6,7 @@ mod ui;
 mod worker;
 
 use crate::tray::{build_tray_icon_rgba, TrayAction, TrayController};
-use crate::ui::{Drawer, ExtraSubTab, FansPowerSubTab};
+use crate::ui::{Drawer, ExtraSubTab, FansPowerSubTab, MonitorSubTab};
 use crate::worker::{BackgroundWorker, SharedState, WorkerCommand};
 use egui::Margin;
 use omvix_core::config::OmenKeyAction;
@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 
 const COMPACT_SIZE: [f32; 2] = [458.0, 668.0];
 const DRAWER_SIZE: [f32; 2] = [632.0, 668.0];
+const MAX_TRAY_RETRY_ATTEMPTS: u8 = 45;
+const TRAY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 #[cfg(windows)]
 use omvix_windows::hotkeys::{
@@ -103,6 +105,19 @@ impl SingleInstanceGuard {
             return Err(());
         }
         Ok(Self(Some(handle.0 as isize)))
+    }
+
+    fn acquire_with_retry(attempts: usize, delay: Duration) -> std::result::Result<Self, ()> {
+        let tries = attempts.max(1);
+        for idx in 0..tries {
+            if let Ok(guard) = Self::acquire() {
+                return Ok(guard);
+            }
+            if idx + 1 < tries {
+                thread::sleep(delay);
+            }
+        }
+        Err(())
     }
 
     fn release(&mut self) {
@@ -623,6 +638,49 @@ fn is_shift_held_at_startup() -> bool {
 }
 
 #[cfg(windows)]
+fn parse_wait_pid_arg(args: &[String]) -> Option<u32> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--wait-pid" {
+            if let Some(val) = iter.next() {
+                if let Ok(pid) = val.parse::<u32>() {
+                    if pid > 0 {
+                        return Some(pid);
+                    }
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--wait-pid=") {
+            if let Ok(pid) = val.parse::<u32>() {
+                if pid > 0 {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn wait_for_parent_pid_exit(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    if let Ok(handle) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        if !handle.is_invalid() {
+            unsafe {
+                let _ = WaitForSingleObject(handle, 8000);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn try_shell_elevate_self(forward_safe: bool) -> std::result::Result<(), ()> {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Foundation::HWND;
@@ -634,11 +692,11 @@ fn try_shell_elevate_self(forward_safe: bool) -> std::result::Result<(), ()> {
     };
     let verb = HSTRING::from("runas");
     let file = HSTRING::from(exe.to_string_lossy().as_ref());
-    let params = HSTRING::from(if forward_safe {
-        "--no-elevate --safe"
-    } else {
-        "--no-elevate"
-    });
+    let mut param_str = format!("--no-elevate --wait-pid {}", std::process::id());
+    if forward_safe {
+        param_str.push_str(" --safe");
+    }
+    let params = HSTRING::from(param_str);
     let res = unsafe {
         ShellExecuteW(
             HWND::default(),
@@ -772,8 +830,17 @@ fn main() {
     }
 
     #[cfg(windows)]
+    let wait_pid = parse_wait_pid_arg(&args);
+
+    #[cfg(windows)]
     let single_instance = {
-        let mut guard = match SingleInstanceGuard::acquire() {
+        if let Some(parent_pid) = wait_pid {
+            wait_for_parent_pid_exit(parent_pid);
+        }
+        let mut guard = match SingleInstanceGuard::acquire_with_retry(
+            if wait_pid.is_some() { 20 } else { 1 },
+            Duration::from_millis(150),
+        ) {
             Ok(g) => g,
             Err(()) => {
                 tracing::info!(
@@ -788,9 +855,9 @@ fn main() {
         };
 
         if !no_elevate && !omvix_windows::system_info::is_process_elevated() {
-            guard.release();
             if try_shell_elevate_self(cli_safe || shift_held).is_ok() {
                 tracing::info!("Launched elevated Omvix Hub instance; exiting non-admin launcher");
+                guard.release();
                 if let Some(h) = &log_handle {
                     h.flush();
                 }
@@ -799,7 +866,7 @@ fn main() {
             tracing::info!(
                 "UAC elevation declined on startup; continuing in non-admin telemetry mode"
             );
-            SingleInstanceGuard::acquire().ok()
+            Some(guard)
         } else {
             Some(guard)
         }
@@ -856,12 +923,19 @@ fn main() {
         ..Default::default()
     };
 
-    let tray_ctrl = match TrayController::new(&i18n) {
-        Ok(t) => Some(t),
-        Err(err) => {
-            tracing::warn!("Could not initialize system tray icon: {err}");
-            None
+    let tray_ctrl = if tray::is_shell_tray_ready() {
+        match TrayController::new(&i18n) {
+            Ok(t) => Some(t),
+            Err(err) => {
+                tracing::warn!("Could not initialize system tray icon: {err}");
+                None
+            }
         }
+    } else {
+        tracing::info!(
+            "Windows shell tray not ready yet at startup; deferring tray icon initialization"
+        );
+        None
     };
 
     let hwnd_atomic = Arc::new(AtomicIsize::new(0));
@@ -916,6 +990,12 @@ fn main() {
     }
 }
 
+enum PendingOsd {
+    Perf(PerformanceMode, Instant),
+    Fan(omvix_core::FanMode, Instant),
+    Battery(String, Instant),
+}
+
 struct OmvixApp {
     cfg: AppConfig,
     cfg_path: PathBuf,
@@ -924,6 +1004,7 @@ struct OmvixApp {
     show_wizard: bool,
     wizard: ui::wizard::WizardState,
     open_drawer: Option<Drawer>,
+    monitor_tab: MonitorSubTab,
     fans_power_tab: FansPowerSubTab,
     extra_tab: ExtraSubTab,
     drawer_hwnd: isize,
@@ -946,11 +1027,15 @@ struct OmvixApp {
     lighting_draft: ui::lighting_display::LightingDisplayDraftState,
     appearance_draft: ui::appearance::AppearanceDraftState,
     hotkeys_draft: ui::hotkeys::HotkeysDraftState,
+    overlay_draft: ui::overlay::OverlayDraftState,
     settings_draft: ui::settings::SettingsThemeDraft,
     hotkey_bind_status: ui::hotkeys::HotkeyBindStatus,
+    overlay_hotkey_bind_status: ui::hotkeys::HotkeyBindStatus,
     hotkey_capture_active: Arc<AtomicBool>,
     last_seen_auto_revision: u64,
     last_seen_config_sync_rev: u64,
+    last_seen_autostart_sync_rev: u64,
+    pending_osd: Option<PendingOsd>,
     window_visible: Arc<AtomicBool>,
     hwnd_atomic: Arc<AtomicIsize>,
     force_quit: Arc<AtomicBool>,
@@ -958,6 +1043,7 @@ struct OmvixApp {
     omen_action_code: Arc<AtomicU8>,
     quitting: bool,
     tray: Option<TrayController>,
+    tray_initialized: Arc<AtomicBool>,
     tray_retry_last: Option<Instant>,
     tray_retry_attempts: u8,
     worker: Option<BackgroundWorker>,
@@ -968,6 +1054,8 @@ struct OmvixApp {
     omen_listener: Option<ListenerHandle>,
     #[cfg(windows)]
     hotkey_listener: Option<ListenerHandle>,
+    #[cfg(windows)]
+    overlay_hotkey_listener: Option<ListenerHandle>,
     #[cfg(windows)]
     power_listener: Option<PowerEventHandle>,
     #[cfg(windows)]
@@ -1021,7 +1109,7 @@ impl OmvixApp {
         }
         let (signal_tx, signal_rx) = mpsc::channel::<AppSignal>();
 
-        // Poll tray events every 80ms; handles show/hide/quit directly on Win32 HWND even when hidden.
+        // Event-driven tray dispatcher (0 Hz idle CPU); handles show/hide/quit directly on Win32 HWND.
         let tray_tx = signal_tx.clone();
         let wake_ctx = ctx.clone();
         let tray_vis = Arc::clone(&window_visible);
@@ -1031,8 +1119,10 @@ impl OmvixApp {
         let tray_force_quit = Arc::clone(&force_quit);
         let tray_quit_started = Arc::clone(&clean_quit_started);
         let _worker_clone_for_tray = worker_command_proxy(&worker);
-        thread::spawn(move || loop {
-            for action in TrayController::poll_actions() {
+        let (tray_action_tx, tray_action_rx) = mpsc::channel::<TrayAction>();
+        TrayController::install_event_handlers(tray_action_tx);
+        thread::spawn(move || {
+            while let Ok(action) = tray_action_rx.recv() {
                 match action {
                     TrayAction::ShowAndFocus => {
                         tray_vis.store(true, Ordering::SeqCst);
@@ -1055,6 +1145,10 @@ impl OmvixApp {
                             win32_show_and_focus_pair(tray_hwnd.load(Ordering::SeqCst), 0);
                             let _ = tray_tx.send(AppSignal::SyncVisibility(true));
                         }
+                        wake_ctx.request_repaint();
+                    }
+                    TrayAction::ToggleOverlay => {
+                        let _ = _worker_clone_for_tray.send(WorkerCommand::ToggleOverlay);
                         wake_ctx.request_repaint();
                     }
                     TrayAction::SetPerformance(mode) => {
@@ -1113,7 +1207,6 @@ impl OmvixApp {
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(80));
         });
 
         let dock_initial = if cfg.general.dock_bottom_right && initial_visible {
@@ -1122,6 +1215,7 @@ impl OmvixApp {
             0
         };
         let initial_main_theme = (cfg.general.custom_theme.clone(), cfg.general.font_scale_pct);
+        let tray_initialized = Arc::new(AtomicBool::new(tray.is_some()));
         let mut app = Self {
             cfg,
             cfg_path,
@@ -1130,6 +1224,7 @@ impl OmvixApp {
             show_wizard,
             wizard: ui::wizard::WizardState::default(),
             open_drawer: None,
+            monitor_tab: MonitorSubTab::default(),
             fans_power_tab: FansPowerSubTab::default(),
             extra_tab: ExtraSubTab::default(),
             drawer_hwnd: 0,
@@ -1152,11 +1247,15 @@ impl OmvixApp {
             lighting_draft: ui::lighting_display::LightingDisplayDraftState::default(),
             appearance_draft: ui::appearance::AppearanceDraftState::default(),
             hotkeys_draft: ui::hotkeys::HotkeysDraftState::default(),
+            overlay_draft: ui::overlay::OverlayDraftState::default(),
             settings_draft: ui::settings::SettingsThemeDraft::default(),
             hotkey_bind_status: ui::hotkeys::HotkeyBindStatus::Disabled,
+            overlay_hotkey_bind_status: ui::hotkeys::HotkeyBindStatus::Disabled,
             hotkey_capture_active: Arc::new(AtomicBool::new(false)),
             last_seen_auto_revision: 0,
             last_seen_config_sync_rev: 0,
+            last_seen_autostart_sync_rev: 0,
+            pending_osd: None,
             window_visible,
             hwnd_atomic,
             force_quit,
@@ -1164,6 +1263,7 @@ impl OmvixApp {
             omen_action_code,
             quitting: false,
             tray,
+            tray_initialized: Arc::clone(&tray_initialized),
             tray_retry_last: None,
             tray_retry_attempts: 0,
             worker: Some(worker),
@@ -1174,6 +1274,8 @@ impl OmvixApp {
             omen_listener: None,
             #[cfg(windows)]
             hotkey_listener: None,
+            #[cfg(windows)]
+            overlay_hotkey_listener: None,
             #[cfg(windows)]
             power_listener: None,
             #[cfg(windows)]
@@ -1215,6 +1317,27 @@ impl OmvixApp {
             }
         }
         app.rebind_hotkeys(&ctx);
+        if !tray_initialized.load(Ordering::Relaxed) {
+            ctx.request_repaint_after(TRAY_RETRY_INTERVAL);
+            let wake_tray = ctx.clone();
+            let init_flag = Arc::clone(&tray_initialized);
+            let quit_flag = Arc::clone(&app.force_quit);
+            let _ = thread::Builder::new()
+                .name("omvix-tray-shell-wait".to_string())
+                .spawn(move || {
+                    for _ in 0..180 {
+                        if init_flag.load(Ordering::Relaxed) || quit_flag.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if tray::is_shell_tray_ready() {
+                            wake_tray.request_repaint();
+                            thread::sleep(TRAY_RETRY_INTERVAL);
+                        } else {
+                            thread::sleep(Duration::from_millis(500));
+                        }
+                    }
+                });
+        }
         app
     }
 
@@ -1246,6 +1369,9 @@ impl OmvixApp {
             if let Some(old) = self.hotkey_listener.take() {
                 old.stop();
             }
+            if let Some(old) = self.overlay_hotkey_listener.take() {
+                old.stop();
+            }
         }
     }
 
@@ -1258,6 +1384,7 @@ impl OmvixApp {
         pending_cmds: &mut Vec<WorkerCommand>,
     ) -> bool {
         if self.hotkeys_draft.capturing_shortcut
+            || self.overlay_draft.capturing_shortcut
             || ctx.wants_keyboard_input()
             || ctx.memory(|m| m.any_popup_open())
         {
@@ -1305,6 +1432,14 @@ impl OmvixApp {
             changed = true;
         } else if alt_left || alt_right {
             match self.open_drawer {
+                Some(Drawer::Monitor) => {
+                    self.monitor_tab = if alt_right {
+                        self.monitor_tab.next()
+                    } else {
+                        self.monitor_tab.prev()
+                    };
+                    changed = true;
+                }
                 Some(Drawer::FansPower) => {
                     self.fans_power_tab = if alt_right {
                         self.fans_power_tab.next()
@@ -1449,6 +1584,57 @@ impl OmvixApp {
             } else {
                 self.hotkey_bind_status = ui::hotkeys::HotkeyBindStatus::Disabled;
             }
+
+            if !self.hotkey_capture_active.load(Ordering::Relaxed)
+                && !self.cfg.overlay.toggle_shortcut.trim().is_empty()
+            {
+                let ov_combo = self.cfg.overlay.toggle_shortcut.trim().to_string();
+                let ov_c = ctx.clone();
+                let ov_cap_active = Arc::clone(&self.hotkey_capture_active);
+                let ov_worker_tx = self.worker.as_ref().map(|w| w.sender_clone());
+                match spawn_global_hotkey_listener(&ov_combo, move || {
+                    if ov_cap_active.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Some(ref wtx) = ov_worker_tx {
+                        let _ = wtx.send(WorkerCommand::ToggleOverlay);
+                    }
+                    ov_c.request_repaint();
+                }) {
+                    Ok(handle) => {
+                        self.overlay_hotkey_listener = Some(handle);
+                        self.overlay_hotkey_bind_status =
+                            ui::hotkeys::HotkeyBindStatus::Bound(ov_combo);
+                    }
+                    Err(err) => {
+                        tracing::warn!("Overlay global hotkey bind failed: {err}");
+                        match &err {
+                            HotkeyBindError::Conflict { shortcut, .. } => {
+                                self.overlay_hotkey_bind_status =
+                                    ui::hotkeys::HotkeyBindStatus::Conflict(shortcut.clone());
+                                if let Ok(mut st) = self.state.lock() {
+                                    st.set_toast(
+                                        self.i18n
+                                            .t("hotkeys.conflict_toast")
+                                            .replace("{shortcut}", shortcut),
+                                        true,
+                                    );
+                                }
+                            }
+                            HotkeyBindError::InvalidSyntax(msg) => {
+                                self.overlay_hotkey_bind_status =
+                                    ui::hotkeys::HotkeyBindStatus::Invalid(msg.clone());
+                            }
+                            HotkeyBindError::OsError { message, .. } => {
+                                self.overlay_hotkey_bind_status =
+                                    ui::hotkeys::HotkeyBindStatus::Error(message.clone());
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.overlay_hotkey_bind_status = ui::hotkeys::HotkeyBindStatus::Disabled;
+            }
         }
         #[cfg(not(windows))]
         let _ = ctx;
@@ -1469,12 +1655,14 @@ impl OmvixApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         self.flush_config_if_dirty();
         if let Some(tray) = &mut self.tray {
-            tray.update_labels(&self.i18n, false);
+            tray.update_visibility_label(&self.i18n, false);
         }
     }
 
     fn request_hide(&mut self, ctx: &egui::Context) {
         self.hotkeys_draft.capturing_shortcut = false;
+        self.overlay_draft.capturing_shortcut = false;
+        self.overlay_draft.capture_error = None;
         let prev_dh = self.drawer_hwnd;
         let had_drawer = self.open_drawer.is_some() || win32_is_window(prev_dh);
         self.open_drawer = None;
@@ -1515,7 +1703,7 @@ impl OmvixApp {
             ctx.request_repaint();
         }
         if let Some(tray) = &mut self.tray {
-            tray.update_labels(&self.i18n, true);
+            tray.update_visibility_label(&self.i18n, true);
         }
     }
 
@@ -1534,19 +1722,19 @@ impl OmvixApp {
             ));
             return;
         }
-        let next = match self.cfg.thermal_fan.performance_mode {
+        let current = self
+            .state
+            .lock()
+            .ok()
+            .map(|s| s.effective_performance_mode)
+            .unwrap_or(self.cfg.thermal_fan.performance_mode);
+        let next = match current {
             PerformanceMode::Quiet => PerformanceMode::Balanced,
             PerformanceMode::Balanced => PerformanceMode::Performance,
             PerformanceMode::Performance => PerformanceMode::Quiet,
         };
-        self.cfg.thermal_fan.performance_mode = next;
-        self.save_config();
+        self.pending_osd = Some(PendingOsd::Perf(next, Instant::now()));
         self.send_cmd(WorkerCommand::SetPerformanceMode(next));
-        show_mode_change_osd(
-            &self.i18n.t("osd.perf_mode_title"),
-            &perf_mode_label(&self.i18n, next),
-            next,
-        );
     }
 
     fn launch_custom_omen_command(&self) {
@@ -1564,6 +1752,8 @@ impl OmvixApp {
         }
         self.quitting = true;
         self.pending_hide_frames = 0;
+        self.tray_initialized.store(true, Ordering::Relaxed);
+        let _ = self.tray.take();
         if self.open_drawer.is_some() || win32_is_window(self.drawer_hwnd) {
             if self.drawer_hwnd != 0 {
                 win32_set_visible(self.drawer_hwnd, false);
@@ -1614,89 +1804,42 @@ impl OmvixApp {
                     self.request_hide(ctx);
                 }
                 AppSignal::TrayPerfChanged(mode) => {
-                    let allow = self
-                        .state
-                        .lock()
-                        .ok()
-                        .map(|s| s.safe_mode.is_none() && s.bios_writes_allowed)
-                        .unwrap_or(false);
-                    if allow {
-                        self.cfg.thermal_fan.performance_mode = mode;
-                        self.save_config();
-                        show_mode_change_osd(
-                            &self.i18n.t("osd.perf_mode_title"),
-                            &perf_mode_label(&self.i18n, mode),
-                            mode,
-                        );
-                    } else if let Some(tray) = &mut self.tray {
-                        tray.invalidate_checked_cache();
-                    }
+                    self.pending_osd = Some(PendingOsd::Perf(mode, Instant::now()));
                 }
                 AppSignal::TrayFanChanged(mode) => {
-                    let allow = self
-                        .state
-                        .lock()
-                        .ok()
-                        .map(|s| {
-                            s.safe_mode.is_none()
-                                && s.bios_writes_allowed
-                                && !s.thermal_guard_active
-                                && !s.sensor_loss_active
-                        })
-                        .unwrap_or(false);
-                    if allow {
-                        self.cfg.thermal_fan.fan_mode = mode;
-                        self.cfg.thermal_fan.gpu_fan_mode = mode;
-                        self.save_config();
-                        show_mode_change_osd(
-                            &self.i18n.t("osd.fan_mode_title"),
-                            &fan_mode_label(&self.i18n, mode),
-                            self.cfg.thermal_fan.performance_mode,
-                        );
-                    } else if let Some(tray) = &mut self.tray {
-                        tray.invalidate_checked_cache();
-                    }
+                    self.pending_osd = Some(PendingOsd::Fan(mode, Instant::now()));
                 }
                 AppSignal::TrayBatteryPreset {
                     enabled,
                     stop_pct,
                     start_pct,
                 } => {
-                    if self.state.lock().ok().and_then(|s| s.safe_mode).is_none() {
-                        self.cfg.battery.enabled = enabled;
-                        self.cfg.battery.stop_threshold_pct = stop_pct;
-                        self.cfg.battery.start_threshold_pct = start_pct;
-                        self.cfg.battery.clear_travel_charge();
-                        self.cfg.battery.mode = if enabled {
-                            omvix_core::BatteryChargeMode::Inhibit
-                        } else {
-                            omvix_core::BatteryChargeMode::Auto
-                        };
-                        self.cfg.battery.active_profile_id = Some(
-                            match stop_pct {
-                                60 => "desktop",
-                                80 => "balanced",
-                                90 => "travel",
-                                _ => "full",
-                            }
-                            .to_string(),
-                        );
-                        self.save_config();
-                        self.send_cmd(WorkerCommand::UpdateConfig(self.cfg.clone()));
-                        self.send_cmd(WorkerCommand::ApplyBatteryNow);
-                        let sub = if enabled {
-                            format!("{stop_pct}%")
-                        } else {
-                            self.i18n.t("battery.preset_full")
-                        };
-                        show_mode_change_osd(
-                            &self.i18n.t("osd.battery_profile_title"),
-                            &sub,
-                            self.cfg.thermal_fan.performance_mode,
-                        );
-                    } else if let Some(tray) = &mut self.tray {
-                        tray.invalidate_checked_cache();
-                    }
+                    let mut next_bat = self.cfg.battery.clone();
+                    next_bat.enabled = enabled;
+                    next_bat.stop_threshold_pct = stop_pct;
+                    next_bat.start_threshold_pct = start_pct;
+                    next_bat.clear_travel_charge();
+                    next_bat.mode = if enabled {
+                        omvix_core::BatteryChargeMode::Inhibit
+                    } else {
+                        omvix_core::BatteryChargeMode::Auto
+                    };
+                    next_bat.active_profile_id = Some(
+                        match stop_pct {
+                            60 => "desktop",
+                            80 => "balanced",
+                            90 => "travel",
+                            _ => "full",
+                        }
+                        .to_string(),
+                    );
+                    let sub = if enabled {
+                        format!("{stop_pct}%")
+                    } else {
+                        self.i18n.t("battery.preset_full")
+                    };
+                    self.pending_osd = Some(PendingOsd::Battery(sub, Instant::now()));
+                    self.send_cmd(WorkerCommand::ApplyBatteryConfig(next_bat));
                 }
                 AppSignal::OmenKeyNonToggle => match self.cfg.hotkeys.omen_key_action {
                     OmenKeyAction::ToggleWindow => {}
@@ -1712,11 +1855,9 @@ impl OmvixApp {
         self.flush_config_if_dirty();
         #[cfg(windows)]
         {
-            // Release global hotkeys & single-instance mutex BEFORE spawning elevated process.
+            // Stop hotkeys so elevated child can bind them, while keeping single-instance mutex
+            // held until `begin_quit` completes saving & worker shutdown (`--wait-pid`).
             self.stop_hotkeys();
-            if let Some(guard) = &mut self.single_instance {
-                guard.release();
-            }
 
             let in_safe_mode = self.state.lock().ok().and_then(|st| st.safe_mode).is_some();
             if try_shell_elevate_self(in_safe_mode).is_ok() {
@@ -1724,8 +1865,7 @@ impl OmvixApp {
                 return;
             }
 
-            // User cancelled UAC or launch failed -> restore mutex and hotkeys.
-            self.single_instance = SingleInstanceGuard::acquire().ok();
+            // User cancelled UAC or launch failed -> restore hotkeys.
             self.rebind_hotkeys(ctx);
         }
         #[cfg(not(windows))]
@@ -1739,22 +1879,19 @@ impl OmvixApp {
             let _ = cg.save_to_path(&self.crash_guard_path);
         }
         self.stop_hotkeys();
-        #[cfg(windows)]
-        if let Some(guard) = &mut self.single_instance {
-            guard.release();
-        }
-        match std::process::Command::new(exe_path).spawn() {
+        match std::process::Command::new(exe_path)
+            .arg("--wait-pid")
+            .arg(std::process::id().to_string())
+            .spawn()
+        {
             Ok(_) => {
+                // Keep single_instance mutex held until `begin_quit` finishes worker shutdown.
                 self.begin_quit(ctx);
             }
             Err(err) => {
                 tracing::error!(path = %exe_path.display(), "Failed to relaunch updated binary: {err}");
                 if let Ok(mut st) = self.state.lock() {
                     st.set_toast(format!("Failed to relaunch updated binary: {err}"), true);
-                }
-                #[cfg(windows)]
-                {
-                    self.single_instance = SingleInstanceGuard::acquire().ok();
                 }
                 self.rebind_hotkeys(ctx);
             }
@@ -1794,6 +1931,8 @@ fn merge_worker_synced_config(dst: &mut AppConfig, synced: &AppConfig) {
     dst.tuning.cpu_boost_mode = synced.tuning.cpu_boost_mode;
     dst.tuning.pl1_watts = synced.tuning.pl1_watts;
     dst.tuning.pl2_watts = synced.tuning.pl2_watts;
+    dst.tuning.preferred_gpu_mode = synced.tuning.preferred_gpu_mode;
+    dst.overlay.enabled = synced.overlay.enabled;
 }
 
 #[cfg(windows)]
@@ -1806,6 +1945,255 @@ fn win32_is_window_visible(hwnd_raw: isize) -> bool {
             hwnd_raw as *mut std::ffi::c_void,
         ))
         .as_bool()
+    }
+}
+
+struct BackgroundTickSync {
+    pending_update_relaunch: Option<PathBuf>,
+    synced_config_rev: u64,
+    synced_config: Option<AppConfig>,
+    auto_applied_revision: u64,
+    active_app_profile_some: bool,
+    effective_performance_mode: PerformanceMode,
+    effective_fan_mode: omvix_core::FanMode,
+    effective_gpu_fan_mode: omvix_core::FanMode,
+    autostart_sync: Option<(bool, u64)>,
+    bat_mode: omvix_core::BatteryChargeMode,
+    has_error_toast: bool,
+}
+
+impl BackgroundTickSync {
+    fn from_state(st: &mut SharedState, take_relaunch: bool) -> Self {
+        Self {
+            pending_update_relaunch: if take_relaunch {
+                st.pending_update_relaunch.take()
+            } else {
+                None
+            },
+            synced_config_rev: st.synced_config_rev,
+            synced_config: st.synced_config.clone(),
+            auto_applied_revision: st.auto_applied_revision,
+            active_app_profile_some: st.active_app_profile.is_some(),
+            effective_performance_mode: st.effective_performance_mode,
+            effective_fan_mode: st.effective_fan_mode,
+            effective_gpu_fan_mode: st.effective_gpu_fan_mode,
+            autostart_sync: st.autostart_sync,
+            bat_mode: st
+                .battery_status
+                .as_ref()
+                .map(|b| b.current_mode)
+                .unwrap_or(omvix_core::BatteryChargeMode::Unknown),
+            has_error_toast: st.last_toast.as_ref().is_some_and(|(_, is_err, _)| *is_err),
+        }
+    }
+
+    fn from_snapshot(st: &Arc<Mutex<SharedState>>, snap: &SharedState) -> Self {
+        let pending_update_relaunch = if snap.pending_update_relaunch.is_some() {
+            st.lock()
+                .ok()
+                .and_then(|mut s| s.pending_update_relaunch.take())
+        } else {
+            None
+        };
+        Self {
+            pending_update_relaunch,
+            synced_config_rev: snap.synced_config_rev,
+            synced_config: snap.synced_config.clone(),
+            auto_applied_revision: snap.auto_applied_revision,
+            active_app_profile_some: snap.active_app_profile.is_some(),
+            effective_performance_mode: snap.effective_performance_mode,
+            effective_fan_mode: snap.effective_fan_mode,
+            effective_gpu_fan_mode: snap.effective_gpu_fan_mode,
+            autostart_sync: snap.autostart_sync,
+            bat_mode: snap
+                .battery_status
+                .as_ref()
+                .map(|b| b.current_mode)
+                .unwrap_or(omvix_core::BatteryChargeMode::Unknown),
+            has_error_toast: snap
+                .last_toast
+                .as_ref()
+                .is_some_and(|(_, is_err, _)| *is_err),
+        }
+    }
+}
+
+impl OmvixApp {
+    /// Applies worker config sync, pending OSDs, tray initialization retries, tray icon updates,
+    /// and dead-worker recovery. Returns `(relaunching_exit, should_save)`.
+    fn apply_background_tick_sync(
+        &mut self,
+        ctx: &egui::Context,
+        tick: BackgroundTickSync,
+    ) -> (bool, bool) {
+        if let Some(path) = tick.pending_update_relaunch {
+            self.relaunch_updated_exe(ctx, &path);
+            return (true, false);
+        }
+
+        let mut should_save = false;
+        if tick.synced_config_rev != self.last_seen_config_sync_rev {
+            self.last_seen_config_sync_rev = tick.synced_config_rev;
+            self.last_seen_auto_revision = tick.auto_applied_revision;
+            if let Some(ref synced) = tick.synced_config {
+                merge_worker_synced_config(&mut self.cfg, synced);
+                self.performance_draft
+                    .sync_power_limits_from(&self.cfg.tuning);
+                self.config_dirty_since = None;
+                should_save = true;
+            }
+            if let Some(pending) = self.pending_osd.take() {
+                match pending {
+                    PendingOsd::Perf(mode, ts)
+                        if ts.elapsed() <= Duration::from_secs(3)
+                            && self.cfg.thermal_fan.performance_mode == mode =>
+                    {
+                        show_mode_change_osd(
+                            &self.i18n.t("osd.perf_mode_title"),
+                            &perf_mode_label(&self.i18n, mode),
+                            mode,
+                        );
+                    }
+                    PendingOsd::Fan(mode, ts)
+                        if ts.elapsed() <= Duration::from_secs(3)
+                            && self.cfg.thermal_fan.fan_mode == mode =>
+                    {
+                        show_mode_change_osd(
+                            &self.i18n.t("osd.fan_mode_title"),
+                            &fan_mode_label(&self.i18n, mode),
+                            self.cfg.thermal_fan.performance_mode,
+                        );
+                    }
+                    PendingOsd::Battery(sub, ts)
+                        if ts.elapsed() <= Duration::from_secs(3) && !tick.has_error_toast =>
+                    {
+                        show_mode_change_osd(
+                            &self.i18n.t("osd.battery_profile_title"),
+                            &sub,
+                            self.cfg.thermal_fan.performance_mode,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(tray) = &mut self.tray {
+                tray.invalidate_checked_cache();
+            }
+        } else if tick.auto_applied_revision != self.last_seen_auto_revision {
+            self.last_seen_auto_revision = tick.auto_applied_revision;
+            if !tick.active_app_profile_some {
+                self.cfg.thermal_fan.performance_mode = tick.effective_performance_mode;
+                self.cfg.thermal_fan.fan_mode = tick.effective_fan_mode;
+                self.cfg.thermal_fan.gpu_fan_mode = tick.effective_gpu_fan_mode;
+                should_save = true;
+            }
+        }
+        if let Some((enabled, rev)) = tick.autostart_sync {
+            if rev != self.last_seen_autostart_sync_rev {
+                self.last_seen_autostart_sync_rev = rev;
+                self.cfg.general.start_with_windows = enabled;
+                should_save = true;
+            }
+        }
+
+        if self.tray.is_none() && self.tray_retry_attempts < MAX_TRAY_RETRY_ATTEMPTS {
+            let retry_due = self
+                .tray_retry_last
+                .is_none_or(|t| t.elapsed() >= TRAY_RETRY_INTERVAL);
+            if retry_due {
+                self.tray_retry_last = Some(Instant::now());
+                self.tray_retry_attempts = self.tray_retry_attempts.saturating_add(1);
+                if tray::is_shell_tray_ready() || self.tray_retry_attempts > 10 {
+                    match TrayController::new(&self.i18n) {
+                        Ok(mut t) => {
+                            t.update_labels(
+                                &self.i18n,
+                                self.window_visible.load(Ordering::Relaxed),
+                            );
+                            self.tray = Some(t);
+                            self.tray_initialized.store(true, Ordering::Relaxed);
+                            tracing::info!(
+                                attempt = self.tray_retry_attempts,
+                                "Initialized system tray icon on startup retry"
+                            );
+                        }
+                        Err(err) if self.tray_retry_attempts == MAX_TRAY_RETRY_ATTEMPTS => {
+                            self.tray_initialized.store(true, Ordering::Relaxed);
+                            tracing::warn!(
+                                "System tray retry exhausted after {MAX_TRAY_RETRY_ATTEMPTS} attempts: {err}"
+                            );
+                        }
+                        Err(_) => {}
+                    }
+                } else if self.tray_retry_attempts == MAX_TRAY_RETRY_ATTEMPTS {
+                    self.tray_initialized.store(true, Ordering::Relaxed);
+                    tracing::warn!(
+                        "System tray retry exhausted after {MAX_TRAY_RETRY_ATTEMPTS} attempts: shell tray not ready"
+                    );
+                }
+            }
+            if self.tray.is_none() && self.tray_retry_attempts < MAX_TRAY_RETRY_ATTEMPTS {
+                ctx.request_repaint_after(TRAY_RETRY_INTERVAL);
+            }
+        }
+
+        if let Some(tray) = &mut self.tray {
+            let (tray_perf, tray_cpu_fan, tray_gpu_fan) = if tick.active_app_profile_some {
+                (
+                    tick.effective_performance_mode,
+                    tick.effective_fan_mode,
+                    tick.effective_gpu_fan_mode,
+                )
+            } else {
+                let gpu_eff = if self.cfg.thermal_fan.link_cpu_gpu_fans {
+                    self.cfg.thermal_fan.fan_mode
+                } else {
+                    self.cfg.thermal_fan.gpu_fan_mode
+                };
+                (
+                    self.cfg.thermal_fan.performance_mode,
+                    self.cfg.thermal_fan.fan_mode,
+                    gpu_eff,
+                )
+            };
+            let tray_fan = if tray_cpu_fan == tray_gpu_fan {
+                Some(tray_cpu_fan)
+            } else {
+                None
+            };
+            tray.update_visual_state(
+                tray_perf,
+                tray_fan,
+                self.cfg.battery.enabled,
+                self.cfg.battery.stop_threshold_pct,
+                tick.bat_mode,
+                self.cfg.overlay.enabled,
+                &self.i18n,
+            );
+        }
+
+        if !self.quitting && self.worker.as_ref().is_some_and(|w| !w.is_alive()) {
+            self.worker_dead = true;
+            if !self.worker_dead_recovery_attempted {
+                self.worker_dead_recovery_attempted = true;
+                tracing::error!(
+                    "Background worker thread exited unexpectedly; attempting BIOS Auto fan restore"
+                );
+                #[cfg(windows)]
+                thread::spawn(
+                    || match omvix_windows::thermal_fan::restore_fan_auto_fresh_wmi() {
+                        Ok(()) => {
+                            tracing::warn!("Dead-worker recovery restored BIOS Auto fan control");
+                        }
+                        Err(err) => {
+                            tracing::error!("Dead-worker Auto fan recovery failed: {err}");
+                        }
+                    },
+                );
+            }
+        }
+
+        (false, should_save)
     }
 }
 
@@ -1881,19 +2269,47 @@ impl eframe::App for OmvixApp {
         }
         self.prev_focused = focused;
 
-        let snapshot_state = self.state.lock().map(|s| s.clone()).unwrap_or_default();
-
-        if snapshot_state.pending_update_relaunch.is_some() {
-            let relaunch_path = self
+        // Zero-clone hidden fast path: skip SharedState deep clone and egui layout while in tray.
+        let is_hidden_idle = !self.window_visible.load(Ordering::Relaxed)
+            && self.pending_hide_frames == 0
+            && !self.quitting;
+        if is_hidden_idle {
+            if self.hotkey_capture_active.swap(false, Ordering::Relaxed) {
+                self.rebind_hotkeys(ctx);
+            }
+            let tick = self
                 .state
                 .lock()
-                .ok()
-                .and_then(|mut s| s.pending_update_relaunch.take());
-            if let Some(path) = relaunch_path {
-                self.relaunch_updated_exe(ctx, &path);
+                .map(|mut s| BackgroundTickSync::from_state(&mut s, true))
+                .unwrap_or_else(|_| BackgroundTickSync {
+                    pending_update_relaunch: None,
+                    synced_config_rev: 0,
+                    synced_config: None,
+                    auto_applied_revision: 0,
+                    active_app_profile_some: false,
+                    effective_performance_mode: self.cfg.thermal_fan.performance_mode,
+                    effective_fan_mode: self.cfg.thermal_fan.fan_mode,
+                    effective_gpu_fan_mode: self.cfg.thermal_fan.gpu_fan_mode,
+                    autostart_sync: None,
+                    bat_mode: omvix_core::BatteryChargeMode::Unknown,
+                    has_error_toast: false,
+                });
+            let (relaunching, should_save) = self.apply_background_tick_sync(ctx, tick);
+            if relaunching {
                 return;
             }
+            if should_save || self.config_dirty_since.is_some() {
+                self.omen_action_code.store(
+                    omen_action_to_code(&self.cfg.hotkeys.omen_key_action),
+                    Ordering::SeqCst,
+                );
+                self.save_config();
+            }
+            return;
         }
+
+        let snapshot_state = self.state.lock().map(|s| s.clone()).unwrap_or_default();
+        let tick = BackgroundTickSync::from_snapshot(&self.state, &snapshot_state);
 
         let main_theme_key = (
             self.cfg.general.custom_theme.clone(),
@@ -1905,108 +2321,9 @@ impl eframe::App for OmvixApp {
         }
 
         let mut pending_cmds: Vec<WorkerCommand> = Vec::new();
-        let mut should_save = false;
-        if snapshot_state.synced_config_rev != self.last_seen_config_sync_rev {
-            self.last_seen_config_sync_rev = snapshot_state.synced_config_rev;
-            self.last_seen_auto_revision = snapshot_state.auto_applied_revision;
-            if let Some(ref synced) = snapshot_state.synced_config {
-                merge_worker_synced_config(&mut self.cfg, synced);
-                self.config_dirty_since = None;
-                should_save = true;
-            }
-        } else if snapshot_state.auto_applied_revision != self.last_seen_auto_revision {
-            self.last_seen_auto_revision = snapshot_state.auto_applied_revision;
-            if snapshot_state.active_app_profile.is_none() {
-                self.cfg.thermal_fan.performance_mode = snapshot_state.effective_performance_mode;
-                self.cfg.thermal_fan.fan_mode = snapshot_state.effective_fan_mode;
-                self.cfg.thermal_fan.gpu_fan_mode = snapshot_state.effective_gpu_fan_mode;
-                should_save = true;
-            }
-        }
-
-        if self.tray.is_none()
-            && self.tray_retry_attempts < 15
-            && self
-                .tray_retry_last
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
-        {
-            self.tray_retry_last = Some(Instant::now());
-            self.tray_retry_attempts = self.tray_retry_attempts.saturating_add(1);
-            match TrayController::new(&self.i18n) {
-                Ok(mut t) => {
-                    t.update_labels(&self.i18n, self.window_visible.load(Ordering::Relaxed));
-                    self.tray = Some(t);
-                    tracing::info!(
-                        attempt = self.tray_retry_attempts,
-                        "Initialized system tray icon on startup retry"
-                    );
-                }
-                Err(err) if self.tray_retry_attempts == 15 => {
-                    tracing::warn!("System tray retry exhausted after 15 attempts: {err}");
-                }
-                Err(_) => {}
-            }
-        }
-
-        if let Some(tray) = &mut self.tray {
-            let bat_mode = snapshot_state
-                .battery_status
-                .as_ref()
-                .map(|b| b.current_mode)
-                .unwrap_or(omvix_core::BatteryChargeMode::Unknown);
-            let (tray_perf, tray_cpu_fan, tray_gpu_fan) =
-                if snapshot_state.active_app_profile.is_some() {
-                    (
-                        snapshot_state.effective_performance_mode,
-                        snapshot_state.effective_fan_mode,
-                        snapshot_state.effective_gpu_fan_mode,
-                    )
-                } else {
-                    let gpu_eff = if self.cfg.thermal_fan.link_cpu_gpu_fans {
-                        self.cfg.thermal_fan.fan_mode
-                    } else {
-                        self.cfg.thermal_fan.gpu_fan_mode
-                    };
-                    (
-                        self.cfg.thermal_fan.performance_mode,
-                        self.cfg.thermal_fan.fan_mode,
-                        gpu_eff,
-                    )
-                };
-            let tray_fan = if tray_cpu_fan == tray_gpu_fan {
-                Some(tray_cpu_fan)
-            } else {
-                None
-            };
-            tray.update_visual_state(
-                tray_perf,
-                tray_fan,
-                self.cfg.battery.enabled,
-                self.cfg.battery.stop_threshold_pct,
-                bat_mode,
-                &self.i18n,
-            );
-        }
-
-        if !self.quitting && self.worker.as_ref().is_some_and(|w| !w.is_alive()) {
-            self.worker_dead = true;
-            if !self.worker_dead_recovery_attempted {
-                self.worker_dead_recovery_attempted = true;
-                tracing::error!(
-                    "Background worker thread exited unexpectedly; attempting BIOS Auto fan restore"
-                );
-                #[cfg(windows)]
-                thread::spawn(
-                    || match omvix_windows::thermal_fan::restore_fan_auto_fresh_wmi() {
-                        Ok(()) => {
-                            tracing::warn!("Dead-worker recovery restored BIOS Auto fan control");
-                        }
-                        Err(err) => {
-                            tracing::error!("Dead-worker Auto fan recovery failed: {err}");
-                        }
-                    },
-                );
-            }
+        let (relaunching, mut should_save) = self.apply_background_tick_sync(ctx, tick);
+        if relaunching {
+            return;
         }
 
         let current_theme = self.cfg.general.custom_theme.clone();
@@ -2222,7 +2539,21 @@ impl eframe::App for OmvixApp {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 match drawer {
                                     Drawer::Monitor => {
-                                        ui.heading(self.i18n.t("monitor.title"));
+                                        for (sub, key) in [
+                                            (MonitorSubTab::LiveCharts, "monitor.sub_charts"),
+                                            (MonitorSubTab::Overlay, "monitor.sub_overlay"),
+                                        ] {
+                                            if theme::pill_button(
+                                                ui,
+                                                &self.i18n.t(key),
+                                                self.monitor_tab == sub,
+                                                &current_theme,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.monitor_tab = sub;
+                                            }
+                                        }
                                     }
                                     Drawer::FansPower => {
                                         for (sub, key) in [
@@ -2305,6 +2636,7 @@ impl eframe::App for OmvixApp {
                                 .id_salt((
                                     "drawer_body_scroll",
                                     drawer,
+                                    self.monitor_tab,
                                     self.fans_power_tab,
                                     self.extra_tab,
                                 ))
@@ -2317,14 +2649,27 @@ impl eframe::App for OmvixApp {
                                     let mut mark_save = || should_save = true;
 
                                     match drawer {
-                                        Drawer::Monitor => ui::monitor::render(
-                                            ui,
-                                            &mut self.cfg,
-                                            &snapshot_state,
-                                            &self.i18n,
-                                            &mut push_cmd,
-                                            &mut mark_save,
-                                        ),
+                                        Drawer::Monitor => match self.monitor_tab {
+                                            MonitorSubTab::LiveCharts => ui::monitor::render(
+                                                ui,
+                                                &mut self.cfg,
+                                                &snapshot_state,
+                                                &self.i18n,
+                                                &mut push_cmd,
+                                                &mut mark_save,
+                                            ),
+                                            MonitorSubTab::Overlay => ui::overlay::render(
+                                                ui,
+                                                &mut self.cfg,
+                                                &snapshot_state,
+                                                &self.i18n,
+                                                &self.overlay_hotkey_bind_status,
+                                                &mut self.overlay_draft,
+                                                &mut push_cmd,
+                                                &mut mark_save,
+                                                &mut || should_rebind_hotkeys = true,
+                                            ),
+                                        },
                                         Drawer::FansPower => match self.fans_power_tab {
                                             FansPowerSubTab::Cpu => ui::performance::render(
                                                 ui,
@@ -2504,9 +2849,13 @@ impl eframe::App for OmvixApp {
             self.reset_drawer_handles();
         }
 
-        let capture_now = self.hotkeys_draft.capturing_shortcut
+        let main_hotkey_cap = self.hotkeys_draft.capturing_shortcut
             && self.open_drawer == Some(Drawer::Extra)
-            && self.extra_tab == ExtraSubTab::Hotkeys
+            && self.extra_tab == ExtraSubTab::Hotkeys;
+        let overlay_hotkey_cap = self.overlay_draft.capturing_shortcut
+            && self.open_drawer == Some(Drawer::Monitor)
+            && self.monitor_tab == MonitorSubTab::Overlay;
+        let capture_now = (main_hotkey_cap || overlay_hotkey_cap)
             && !self.show_wizard
             && self.window_visible.load(Ordering::Relaxed);
         let prev_capture = self
@@ -2514,8 +2863,13 @@ impl eframe::App for OmvixApp {
             .swap(capture_now, Ordering::Relaxed);
         if capture_now && !prev_capture {
             #[cfg(windows)]
-            if let Some(old) = self.hotkey_listener.take() {
-                old.stop();
+            {
+                if let Some(old) = self.hotkey_listener.take() {
+                    old.stop();
+                }
+                if let Some(old) = self.overlay_hotkey_listener.take() {
+                    old.stop();
+                }
             }
         } else if !capture_now && prev_capture {
             should_rebind_hotkeys = true;
@@ -2534,6 +2888,7 @@ impl eframe::App for OmvixApp {
             self.lighting_draft = ui::lighting_display::LightingDisplayDraftState::default();
             self.appearance_draft = ui::appearance::AppearanceDraftState::default();
             self.hotkeys_draft = ui::hotkeys::HotkeysDraftState::default();
+            self.overlay_draft = ui::overlay::OverlayDraftState::default();
             self.settings_draft = ui::settings::SettingsThemeDraft::default();
             self.last_seen_config_sync_rev = snapshot_state.synced_config_rev;
             self.last_seen_auto_revision = snapshot_state.auto_applied_revision;
@@ -2605,6 +2960,8 @@ mod tests {
         dst.general.font_scale_pct = 115;
         dst.general.hide_on_focus_loss = true;
         dst.hotkeys.global_toggle_shortcut = "Ctrl+Alt+O".to_string();
+        dst.overlay.opacity_pct = 70;
+        dst.overlay.enabled = false;
 
         let mut synced = AppConfig::default();
         synced.general.language = "en".to_string();
@@ -2612,6 +2969,8 @@ mod tests {
         synced.general.font_scale_pct = 100;
         synced.general.hide_on_focus_loss = false;
         synced.hotkeys.global_toggle_shortcut = String::new();
+        synced.overlay.opacity_pct = 100;
+        synced.overlay.enabled = true;
         synced.thermal_fan.performance_mode = PerformanceMode::Performance;
         synced.thermal_fan.fan_mode = FanMode::Manual;
         synced.thermal_fan.manual_speed_pct = 75;
@@ -2633,8 +2992,10 @@ mod tests {
         assert_eq!(dst.general.font_scale_pct, 115);
         assert!(dst.general.hide_on_focus_loss);
         assert_eq!(dst.hotkeys.global_toggle_shortcut, "Ctrl+Alt+O");
+        assert_eq!(dst.overlay.opacity_pct, 70);
 
         // Worker-owned hardware fields synced
+        assert!(dst.overlay.enabled);
         assert_eq!(
             dst.thermal_fan.performance_mode,
             PerformanceMode::Performance
@@ -2650,5 +3011,24 @@ mod tests {
         assert_eq!(dst.tuning.cpu_boost_mode, Some(CpuBoostMode::Disabled));
         assert_eq!(dst.tuning.pl1_watts, Some(45));
         assert_eq!(dst.tuning.pl2_watts, Some(90));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_wait_pid_arg_extracts_positive_pids() {
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            super::parse_wait_pid_arg(&s(&["omvix-hub.exe", "--wait-pid", "4321"])),
+            Some(4321)
+        );
+        assert_eq!(
+            super::parse_wait_pid_arg(&s(&["omvix-hub.exe", "--no-elevate", "--wait-pid=9876"])),
+            Some(9876)
+        );
+        assert_eq!(
+            super::parse_wait_pid_arg(&s(&["omvix-hub.exe", "--wait-pid", "0"])),
+            None
+        );
+        assert_eq!(super::parse_wait_pid_arg(&s(&["omvix-hub.exe"])), None);
     }
 }

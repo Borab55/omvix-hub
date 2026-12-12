@@ -206,7 +206,7 @@ pub fn validate_github_release_url(url: &str) -> Result<()> {
     if trimmed.chars().any(|c| {
         c.is_whitespace()
             || c.is_control()
-            || matches!(c, '\\' | '"' | '\'' | '`' | ';' | '|' | '&' | '<' | '>')
+            || matches!(c, '\\' | '"' | '\'' | '`' | ';' | '|' | '<' | '>')
     }) {
         return Err(OmvixError::Config(format!(
             "Unsafe characters in update URL: {trimmed}"
@@ -226,20 +226,38 @@ pub fn validate_github_release_url(url: &str) -> Result<()> {
         || authority.contains('?')
         || authority.contains('#')
         || authority.contains(':')
+        || authority.contains('&')
     {
         return Err(OmvixError::Config(format!(
             "Invalid host in update URL: {trimmed}"
         )));
     }
-    if path.split('/').any(|seg| seg == "..") {
+    if path.contains('#') {
+        return Err(OmvixError::Config(format!(
+            "Fragments are not allowed in update URL: {trimmed}"
+        )));
+    }
+    let (raw_path, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+    if raw_path.contains('&') {
+        return Err(OmvixError::Config(format!(
+            "Unexpected '&' in update URL path: {trimmed}"
+        )));
+    }
+    if raw_path.split('/').any(|seg| seg == "..") {
         return Err(OmvixError::Config(format!(
             "Path traversal not allowed in update URL: {trimmed}"
         )));
     }
 
     let host_lower = authority.to_ascii_lowercase();
-    let path_lower = path.to_ascii_lowercase();
-    if path_lower.contains("%2e") || path_lower.contains("%2f") || path_lower.contains("%5c") {
+    let raw_path_lower = raw_path.to_ascii_lowercase();
+    if raw_path_lower.contains("%2e")
+        || raw_path_lower.contains("%2f")
+        || raw_path_lower.contains("%5c")
+    {
         return Err(OmvixError::Config(format!(
             "Encoded path traversal not allowed in update URL: {trimmed}"
         )));
@@ -250,16 +268,39 @@ pub fn validate_github_release_url(url: &str) -> Result<()> {
         GITHUB_REPO.to_ascii_lowercase()
     );
 
+    let is_cdn_host = matches!(
+        host_lower.as_str(),
+        "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    );
+    if let Some(q) = query {
+        if q.is_empty() || (!is_cdn_host && q.contains('&')) {
+            return Err(OmvixError::Config(format!(
+                "Disallowed query parameters in update URL: {trimmed}"
+            )));
+        }
+        if is_cdn_host && q.split('&').any(str::is_empty) {
+            return Err(OmvixError::Config(format!(
+                "Malformed query parameters in CDN update URL: {trimmed}"
+            )));
+        }
+    } else if path.contains('&') {
+        return Err(OmvixError::Config(format!(
+            "Unexpected '&' in update URL: {trimmed}"
+        )));
+    }
+
     let allowed = match host_lower.as_str() {
-        "api.github.com" => path_lower.starts_with(&format!("/repos{repo_prefix}")),
+        "api.github.com" => raw_path_lower.starts_with(&format!("/repos{repo_prefix}")),
         "github.com" => {
             let releases_exact = format!("{repo_prefix}releases");
             let releases_prefix = format!("{repo_prefix}releases/");
-            path_lower == releases_exact || path_lower.starts_with(&releases_prefix)
+            raw_path_lower == releases_exact || raw_path_lower.starts_with(&releases_prefix)
         }
         "objects.githubusercontent.com"
         | "release-assets.githubusercontent.com"
-        | "github-releases.githubusercontent.com" => path.len() > 1,
+        | "github-releases.githubusercontent.com" => raw_path.len() > 1,
         _ => false,
     };
 
@@ -307,6 +348,11 @@ pub enum UpdateSignatureStatus {
         issuer: String,
         thumbprint: String,
     },
+    UnpinnedSigner {
+        subject: String,
+        issuer: String,
+        thumbprint: String,
+    },
     UnsignedSha256Only,
     Rejected(String),
 }
@@ -334,7 +380,8 @@ impl StagedUpdate {
         }
         match &self.signature {
             UpdateSignatureStatus::AuthenticodeValid { .. } => true,
-            UpdateSignatureStatus::UnsignedSha256Only => allow_unsigned_sha256,
+            UpdateSignatureStatus::UnpinnedSigner { .. }
+            | UpdateSignatureStatus::UnsignedSha256Only => allow_unsigned_sha256,
             UpdateSignatureStatus::Rejected(_) => false,
         }
     }
@@ -602,17 +649,24 @@ pub fn evaluate_authenticode_signature(
                 "Valid Authenticode signature is missing Subject or Issuer metadata".to_string(),
             );
         }
-        if let Some(expected_subj) = pinned_subject {
-            if subject != expected_subj.trim() {
-                return UpdateSignatureStatus::Rejected(format!(
-                    "Signer Subject mismatch: expected `{expected_subj}`, got `{subject}`"
-                ));
+        match pinned_subject.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(expected_subj) => {
+                if subject != expected_subj {
+                    return UpdateSignatureStatus::Rejected(format!(
+                        "Signer Subject mismatch: expected `{expected_subj}`, got `{subject}`"
+                    ));
+                }
+                UpdateSignatureStatus::AuthenticodeValid {
+                    subject: subject.to_string(),
+                    issuer: issuer.to_string(),
+                    thumbprint: thumbprint.to_string(),
+                }
             }
-        }
-        UpdateSignatureStatus::AuthenticodeValid {
-            subject: subject.to_string(),
-            issuer: issuer.to_string(),
-            thumbprint: thumbprint.to_string(),
+            None => UpdateSignatureStatus::UnpinnedSigner {
+                subject: subject.to_string(),
+                issuer: issuer.to_string(),
+                thumbprint: thumbprint.to_string(),
+            },
         }
     } else if status.eq_ignore_ascii_case("NotSigned") {
         UpdateSignatureStatus::UnsignedSha256Only
@@ -845,6 +899,12 @@ mod tests {
         let eval_unsigned = evaluate_authenticode_signature(&unsigned_sig, None);
         assert_eq!(eval_unsigned, UpdateSignatureStatus::UnsignedSha256Only);
 
+        let eval_unpinned = evaluate_authenticode_signature(&valid_sig, None);
+        assert!(matches!(
+            eval_unpinned,
+            UpdateSignatureStatus::UnpinnedSigner { .. }
+        ));
+
         let tampered_sig = AuthenticodeInfo {
             status: "HashMismatch".into(),
             subject: Some("CN=Omvix Studio".into()),
@@ -869,6 +929,11 @@ mod tests {
         assert!(staged_signed.can_install(false));
         assert!(staged_signed.can_install(true));
 
+        let mut staged_unpinned = staged_signed.clone();
+        staged_unpinned.signature = eval_unpinned;
+        assert!(!staged_unpinned.can_install(false));
+        assert!(staged_unpinned.can_install(true));
+
         let mut staged_unsigned = staged_signed.clone();
         staged_unsigned.signature = UpdateSignatureStatus::UnsignedSha256Only;
         assert!(!staged_unsigned.can_install(false));
@@ -881,5 +946,34 @@ mod tests {
         let mut staged_rejected = staged_signed;
         staged_rejected.signature = UpdateSignatureStatus::Rejected("HashMismatch".into());
         assert!(!staged_rejected.can_install(true));
+    }
+
+    #[test]
+    fn url_validation_allows_query_ampersand_only_on_cdn_hosts() {
+        assert!(validate_github_release_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/omvix-hub.exe?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=abc&X-Amz-Signature=deadbeef"
+        ).is_ok());
+        assert!(validate_github_release_url(
+            "https://release-assets.githubusercontent.com/asset/123?token=foo&sig=bar"
+        )
+        .is_ok());
+        // Path `&` and malformed empty query pairs are rejected.
+        assert!(validate_github_release_url(
+            "https://objects.githubusercontent.com/bad&path/omvix.exe?a=1"
+        )
+        .is_err());
+        assert!(validate_github_release_url(
+            "https://objects.githubusercontent.com/ok/omvix.exe?a=1&&b=2"
+        )
+        .is_err());
+        // `&` on non-CDN hosts remains rejected even inside queries.
+        assert!(validate_github_release_url(
+            "https://api.github.com/repos/borabozkus/hp-omen-hub-lite/releases?a=1&b=2"
+        )
+        .is_err());
+        assert!(validate_github_release_url(
+            "https://github.com/borabozkus/hp-omen-hub-lite/releases?tag=v1&foo=bar"
+        )
+        .is_err());
     }
 }

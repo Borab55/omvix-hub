@@ -9,6 +9,8 @@ pub mod display;
 #[cfg(windows)]
 pub mod emi;
 #[cfg(windows)]
+pub mod etw_fps;
+#[cfg(windows)]
 pub mod gpu_mux;
 #[cfg(windows)]
 pub mod hotkeys;
@@ -16,6 +18,8 @@ pub mod hotkeys;
 pub mod keyboard;
 #[cfg(windows)]
 pub mod notifications;
+#[cfg(windows)]
+pub mod overlay_hud;
 #[cfg(windows)]
 pub mod paths;
 #[cfg(windows)]

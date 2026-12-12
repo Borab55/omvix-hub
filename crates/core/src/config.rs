@@ -10,7 +10,13 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::thermal::{DEFAULT_GUARD_CPU_TEMP_C, DEFAULT_GUARD_SUSTAIN_SECS};
+use crate::thermal::{
+    DEFAULT_GUARD_CHASSIS_TEMP_C, DEFAULT_GUARD_CPU_TEMP_C, DEFAULT_GUARD_GPU_TEMP_C,
+    DEFAULT_GUARD_RELEASE_HYSTERESIS_C, DEFAULT_GUARD_SUSTAIN_SECS, MAX_GUARD_CHASSIS_TEMP_C,
+    MAX_GUARD_CPU_TEMP_C, MAX_GUARD_GPU_TEMP_C, MAX_GUARD_RELEASE_HYSTERESIS_C,
+    MAX_GUARD_SUSTAIN_SECS, MIN_GUARD_CHASSIS_TEMP_C, MIN_GUARD_CPU_TEMP_C, MIN_GUARD_GPU_TEMP_C,
+    MIN_GUARD_RELEASE_HYSTERESIS_C, MIN_GUARD_SUSTAIN_SECS,
+};
 
 pub const CURRENT_CONFIG_VERSION: u32 = 9;
 pub const DEFAULT_TRAVEL_CHARGE_DURATION_SECS: i64 = 12 * 3600;
@@ -649,6 +655,26 @@ impl Default for GeneralConfig {
     }
 }
 
+fn default_restore_fan_on_startup() -> bool {
+    true
+}
+
+fn default_guard_enabled() -> bool {
+    true
+}
+
+fn default_guard_gpu_temp_c() -> u8 {
+    DEFAULT_GUARD_GPU_TEMP_C
+}
+
+fn default_guard_chassis_temp_c() -> u8 {
+    DEFAULT_GUARD_CHASSIS_TEMP_C
+}
+
+fn default_guard_release_hysteresis_c() -> u8 {
+    DEFAULT_GUARD_RELEASE_HYSTERESIS_C
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThermalFanConfig {
@@ -662,9 +688,23 @@ pub struct ThermalFanConfig {
     pub link_cpu_gpu_fans: bool,
     pub keep_alive_enabled: bool,
     pub keep_alive_interval_secs: u64,
+    #[serde(default = "default_guard_enabled")]
+    pub guard_enabled: bool,
     pub guard_cpu_temp_c: u8,
+    #[serde(default = "default_guard_gpu_temp_c")]
+    pub guard_gpu_temp_c: u8,
+    #[serde(default = "default_guard_chassis_temp_c")]
+    pub guard_chassis_temp_c: u8,
     pub guard_sustain_secs: u8,
+    #[serde(default = "default_guard_release_hysteresis_c")]
+    pub guard_release_hysteresis_c: u8,
+    #[serde(default = "default_guard_enabled")]
+    pub guard_monitor_low_rpm: bool,
+    #[serde(default = "default_guard_enabled")]
+    pub guard_allow_auto_override: bool,
     pub sync_windows_power_mode: bool,
+    #[serde(default = "default_restore_fan_on_startup")]
+    pub restore_fan_on_startup: bool,
 }
 
 impl Default for ThermalFanConfig {
@@ -680,9 +720,16 @@ impl Default for ThermalFanConfig {
             link_cpu_gpu_fans: false,
             keep_alive_enabled: true,
             keep_alive_interval_secs: 45,
+            guard_enabled: true,
             guard_cpu_temp_c: DEFAULT_GUARD_CPU_TEMP_C,
+            guard_gpu_temp_c: DEFAULT_GUARD_GPU_TEMP_C,
+            guard_chassis_temp_c: DEFAULT_GUARD_CHASSIS_TEMP_C,
             guard_sustain_secs: DEFAULT_GUARD_SUSTAIN_SECS,
+            guard_release_hysteresis_c: DEFAULT_GUARD_RELEASE_HYSTERESIS_C,
+            guard_monitor_low_rpm: true,
+            guard_allow_auto_override: true,
             sync_windows_power_mode: true,
+            restore_fan_on_startup: true,
         }
     }
 }
@@ -936,6 +983,7 @@ pub struct AppConfig {
     pub app_profiles: AppProfilesConfig,
     pub hotkeys: HotkeyConfig,
     pub tuning: TuningConfig,
+    pub overlay: crate::overlay::OverlayConfig,
 }
 
 impl Default for AppConfig {
@@ -951,6 +999,7 @@ impl Default for AppConfig {
             app_profiles: AppProfilesConfig::default(),
             hotkeys: HotkeyConfig::default(),
             tuning: TuningConfig::default(),
+            overlay: crate::overlay::OverlayConfig::default(),
         }
     }
 }
@@ -1131,6 +1180,7 @@ impl AppConfig {
 
         self.general.telemetry_interval_ms = self.general.telemetry_interval_ms.clamp(100, 10_000);
         self.general.font_scale_pct = self.general.font_scale_pct.clamp(85, 130);
+        self.overlay.sanitize();
         self.logging.max_total_mb = self.logging.max_total_mb.clamp(5, 100);
         self.logging.max_files = self.logging.max_files.clamp(1, 16);
 
@@ -1138,8 +1188,27 @@ impl AppConfig {
         self.thermal_fan.gpu_manual_speed_pct = self.thermal_fan.gpu_manual_speed_pct.clamp(0, 100);
         self.thermal_fan.keep_alive_interval_secs =
             self.thermal_fan.keep_alive_interval_secs.clamp(15, 110);
-        self.thermal_fan.guard_cpu_temp_c = self.thermal_fan.guard_cpu_temp_c.clamp(90, 98);
-        self.thermal_fan.guard_sustain_secs = self.thermal_fan.guard_sustain_secs.clamp(10, 30);
+        self.thermal_fan.guard_cpu_temp_c = self
+            .thermal_fan
+            .guard_cpu_temp_c
+            .clamp(MIN_GUARD_CPU_TEMP_C, MAX_GUARD_CPU_TEMP_C);
+        self.thermal_fan.guard_gpu_temp_c = self
+            .thermal_fan
+            .guard_gpu_temp_c
+            .clamp(MIN_GUARD_GPU_TEMP_C, MAX_GUARD_GPU_TEMP_C);
+        self.thermal_fan.guard_chassis_temp_c = self
+            .thermal_fan
+            .guard_chassis_temp_c
+            .clamp(MIN_GUARD_CHASSIS_TEMP_C, MAX_GUARD_CHASSIS_TEMP_C);
+        self.thermal_fan.guard_sustain_secs = self
+            .thermal_fan
+            .guard_sustain_secs
+            .clamp(MIN_GUARD_SUSTAIN_SECS, MAX_GUARD_SUSTAIN_SECS);
+        self.thermal_fan.guard_release_hysteresis_c =
+            self.thermal_fan.guard_release_hysteresis_c.clamp(
+                MIN_GUARD_RELEASE_HYSTERESIS_C,
+                MAX_GUARD_RELEASE_HYSTERESIS_C,
+            );
 
         let had_too_few = self.thermal_fan.custom_curve.points.len() < 2;
         if self.thermal_fan.custom_curve.normalize() {
@@ -2236,5 +2305,119 @@ performance_mode = "Eco"
         );
         assert!(path.exists());
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn restore_fan_on_startup_defaults_true_and_respects_false() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let legacy_path = std::env::temp_dir().join(format!("omvix_fan_restore_def_{nanos}.toml"));
+        fs::write(&legacy_path, "[thermal_fan]\nfan_mode = \"Manual\"\n").unwrap();
+        let legacy = AppConfig::load_or_quarantine_corrupt_with_stamp(&legacy_path, "legacy");
+        assert!(!legacy.load_failed);
+        assert!(legacy.config.thermal_fan.restore_fan_on_startup);
+        let _ = fs::remove_file(&legacy_path);
+
+        let false_path = std::env::temp_dir().join(format!("omvix_fan_restore_false_{nanos}.toml"));
+        fs::write(
+            &false_path,
+            "[thermal_fan]\nrestore_fan_on_startup = false\n",
+        )
+        .unwrap();
+        let disabled = AppConfig::load_or_quarantine_corrupt_with_stamp(&false_path, "false");
+        assert!(!disabled.load_failed);
+        assert!(!disabled.config.thermal_fan.restore_fan_on_startup);
+        let _ = fs::remove_file(&false_path);
+    }
+
+    #[test]
+    fn overlay_config_roundtrip_and_legacy_default() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let legacy_path = std::env::temp_dir().join(format!("omvix_overlay_legacy_{nanos}.toml"));
+        fs::write(&legacy_path, "[general]\nlanguage = \"tr\"\n").unwrap();
+        let legacy = AppConfig::load_or_quarantine_corrupt_with_stamp(&legacy_path, "legacy");
+        assert!(!legacy.load_failed);
+        assert!(!legacy.config.overlay.enabled);
+        assert_eq!(legacy.config.overlay.toggle_shortcut, "Ctrl+Shift+F");
+        assert!(legacy.config.overlay.show_fps);
+        assert!(legacy.config.overlay.graph_fps);
+        let _ = fs::remove_file(&legacy_path);
+
+        let rt_path = std::env::temp_dir().join(format!("omvix_overlay_rt_{nanos}.toml"));
+        let mut cfg = AppConfig::default();
+        cfg.overlay.enabled = true;
+        cfg.overlay.position = crate::overlay::OverlayPosition::TopRight;
+        cfg.overlay.layout = crate::overlay::OverlayLayout::HorizontalBar;
+        cfg.overlay.opacity_pct = 120; // should clamp to 100 on save/load sanitize
+        cfg.overlay.graph_cpu_temp = true;
+        cfg.save_to_path(&rt_path).unwrap();
+        let loaded = AppConfig::load_from_path(&rt_path).unwrap();
+        assert!(loaded.overlay.enabled);
+        assert_eq!(
+            loaded.overlay.position,
+            crate::overlay::OverlayPosition::TopRight
+        );
+        assert_eq!(
+            loaded.overlay.layout,
+            crate::overlay::OverlayLayout::HorizontalBar
+        );
+        assert_eq!(loaded.overlay.opacity_pct, 100);
+        assert!(loaded.overlay.graph_cpu_temp);
+        let _ = fs::remove_file(&rt_path);
+    }
+
+    #[test]
+    fn advanced_guard_fields_default_for_legacy_toml_and_clamp_on_sanitize() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let legacy_path = std::env::temp_dir().join(format!("omvix_guard_legacy_{nanos}.toml"));
+        fs::write(
+            &legacy_path,
+            format!(
+                "config_version = {CURRENT_CONFIG_VERSION}\n[thermal_fan]\nguard_cpu_temp_c = 93\n"
+            ),
+        )
+        .unwrap();
+        let loaded = AppConfig::load_or_quarantine_corrupt_with_stamp(&legacy_path, "legacy");
+        assert!(!loaded.load_failed);
+        assert!(loaded.config.thermal_fan.guard_enabled);
+        assert_eq!(loaded.config.thermal_fan.guard_cpu_temp_c, 93);
+        assert_eq!(
+            loaded.config.thermal_fan.guard_gpu_temp_c,
+            DEFAULT_GUARD_GPU_TEMP_C
+        );
+        assert_eq!(
+            loaded.config.thermal_fan.guard_chassis_temp_c,
+            DEFAULT_GUARD_CHASSIS_TEMP_C
+        );
+        assert_eq!(
+            loaded.config.thermal_fan.guard_release_hysteresis_c,
+            DEFAULT_GUARD_RELEASE_HYSTERESIS_C
+        );
+        assert!(loaded.config.thermal_fan.guard_monitor_low_rpm);
+        assert!(loaded.config.thermal_fan.guard_allow_auto_override);
+        let _ = fs::remove_file(&legacy_path);
+
+        let mut cfg = AppConfig::default();
+        cfg.thermal_fan.guard_gpu_temp_c = 70;
+        cfg.thermal_fan.guard_chassis_temp_c = 80;
+        cfg.thermal_fan.guard_release_hysteresis_c = 1;
+        let _ = cfg.sanitize();
+        assert_eq!(cfg.thermal_fan.guard_gpu_temp_c, MIN_GUARD_GPU_TEMP_C);
+        assert_eq!(
+            cfg.thermal_fan.guard_chassis_temp_c,
+            MAX_GUARD_CHASSIS_TEMP_C
+        );
+        assert_eq!(
+            cfg.thermal_fan.guard_release_hysteresis_c,
+            MIN_GUARD_RELEASE_HYSTERESIS_C
+        );
     }
 }

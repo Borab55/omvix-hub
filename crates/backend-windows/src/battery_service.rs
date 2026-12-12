@@ -633,7 +633,7 @@ pub fn uninstall_service_zero_trace() -> Result<String> {
     crate::autostart::remove_autostart_and_installed_copy();
     let pawnio_dir = paths::pawnio_module_dir();
     if pawnio_dir.exists()
-        && fs::remove_dir_all(&pawnio_dir).is_err()
+        && crate::security_fs::remove_dir_tree_no_reparse(&pawnio_dir).is_err()
         && schedule_delete_on_reboot(&pawnio_dir)
     {
         deferred_reboot = true;
@@ -650,19 +650,23 @@ pub fn uninstall_service_zero_trace() -> Result<String> {
             if schedule_delete_on_reboot(&exe_path) {
                 deferred_reboot = true;
             }
-        } else if while_in_use(|| fs::remove_file(&exe_path)).is_err()
+        } else if !crate::security_fs::is_reparse_point(&exe_path)
+            && while_in_use(|| fs::remove_file(&exe_path)).is_err()
             && schedule_delete_on_reboot(&exe_path)
         {
             deferred_reboot = true;
         }
     }
-    if i_dir.exists() && fs::remove_dir_all(&i_dir).is_err() && schedule_delete_on_reboot(&i_dir) {
+    if i_dir.exists()
+        && crate::security_fs::remove_dir_tree_no_reparse(&i_dir).is_err()
+        && schedule_delete_on_reboot(&i_dir)
+    {
         deferred_reboot = true;
     }
 
     let d_dir = paths::omvix_program_data_dir();
     if d_dir.exists()
-        && while_in_use(|| fs::remove_dir_all(&d_dir)).is_err()
+        && while_in_use(|| crate::security_fs::remove_dir_tree_no_reparse(&d_dir)).is_err()
         && schedule_delete_on_reboot(&d_dir)
     {
         deferred_reboot = true;

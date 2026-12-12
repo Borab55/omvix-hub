@@ -448,6 +448,10 @@ pub fn verify_and_repair_autostart_task(current_exe: &Path, config_enabled: bool
     }
 
     let installed = paths::installed_gui_exe();
+    if task_exists {
+        // Ensure a stale non-elevated HKCU Run entry cannot spawn a duplicate copy at logon.
+        let _ = set_registry_autostart(false, &installed);
+    }
     let task_cmd = query_elevated_task_command();
     let cmd_ok = task_cmd
         .as_deref()
@@ -477,9 +481,19 @@ pub fn remove_autostart_and_installed_copy() {
     let _ = set_registry_autostart(false, &installed);
 
     let dir = paths::install_dir();
+    if crate::security_fs::is_reparse_point(&dir) {
+        tracing::warn!(
+            path = %dir.display(),
+            "Refusing to traverse reparse point at install_dir during autostart cleanup"
+        );
+        return;
+    }
     if let Ok(entries) = fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let path = entry.path();
+            if crate::security_fs::is_reparse_point(&path) {
+                continue;
+            }
             let name = entry.file_name();
             let lower = name.to_string_lossy().to_ascii_lowercase();
             if (lower == "omvix-hub.exe" || lower.starts_with("omvix-hub.exe.old"))

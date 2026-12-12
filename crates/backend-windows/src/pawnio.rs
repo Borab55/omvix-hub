@@ -2,14 +2,19 @@ use crate::paths;
 use crate::security_fs::is_reparse_point;
 use crate::system_info::is_process_elevated;
 use omvix_core::{OmvixError, Result};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 
@@ -302,15 +307,57 @@ try {
     }
 }
 
-fn read_verified_module(path: &Path) -> Option<Vec<u8>> {
-    if !path.is_file() || is_reparse_point(path) {
+const MAX_MODULE_BYTES: usize = 4 * 1024 * 1024;
+
+fn has_reparse_ancestor(path: &Path) -> bool {
+    path.ancestors()
+        .any(|ancestor| ancestor.parent().is_some() && is_reparse_point(ancestor))
+}
+
+fn read_verified_module_with_sha(path: &Path, expected_sha256: &str) -> Option<Vec<u8>> {
+    if has_reparse_ancestor(path) {
+        tracing::warn!(
+            path = %path.display(),
+            "Refusing to load module with reparse point in ancestor chain"
+        );
         return None;
     }
-    let bytes = fs::read(path).ok()?;
-    if bytes.is_empty() {
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.is_err() {
         return None;
     }
-    if sha256_hex(&bytes) == INTEL_MSR_BIN_SHA256 {
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+    {
+        tracing::warn!(
+            path = %path.display(),
+            "Refusing to load reparse point or directory as PawnIO module"
+        );
+        return None;
+    }
+
+    let size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+    if size == 0 || size > MAX_MODULE_BYTES as u64 {
+        tracing::warn!(
+            path = %path.display(),
+            len = size,
+            "Refusing to load IntelMSR.bin with invalid size"
+        );
+        return None;
+    }
+
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_MODULE_BYTES {
+        return None;
+    }
+    if sha256_hex(&bytes) == expected_sha256 {
         Some(bytes)
     } else {
         tracing::warn!(
@@ -319,6 +366,10 @@ fn read_verified_module(path: &Path) -> Option<Vec<u8>> {
         );
         None
     }
+}
+
+fn read_verified_module(path: &Path) -> Option<Vec<u8>> {
+    read_verified_module_with_sha(path, INTEL_MSR_BIN_SHA256)
 }
 
 fn try_migrate_legacy_module(bytes: &[u8], target: &Path) -> bool {
@@ -352,18 +403,18 @@ fn try_migrate_legacy_module(bytes: &[u8], target: &Path) -> bool {
     true
 }
 
-fn find_intel_msr_module() -> Option<PathBuf> {
+fn find_intel_msr_module_bytes() -> Option<(PathBuf, Vec<u8>)> {
     let protected = paths::pawnio_module_dir().join("IntelMSR.bin");
-    if read_verified_module(&protected).is_some() {
-        return Some(protected);
+    if let Some(bytes) = read_verified_module(&protected) {
+        return Some((protected, bytes));
     }
 
     let system_mod = paths::program_files_dir()
         .join("PawnIO")
         .join("modules")
         .join("IntelMSR.bin");
-    if system_mod.is_file() && !is_reparse_point(&system_mod) {
-        return Some(system_mod);
+    if let Some(bytes) = read_verified_module(&system_mod) {
+        return Some((system_mod, bytes));
     }
 
     let mut legacy_candidates = Vec::new();
@@ -384,13 +435,17 @@ fn find_intel_msr_module() -> Option<PathBuf> {
     for legacy in legacy_candidates {
         if let Some(bytes) = read_verified_module(&legacy) {
             if try_migrate_legacy_module(&bytes, &protected) {
-                return Some(protected);
+                return Some((protected, bytes));
             }
-            return Some(legacy);
+            return Some((legacy, bytes));
         }
     }
 
     None
+}
+
+fn find_intel_msr_module() -> Option<PathBuf> {
+    find_intel_msr_module_bytes().map(|(path, _)| path)
 }
 
 /// Pure-Rust Win32 `DeviceIoControl` reader for CPU package die temperature via signed PawnIO + `IntelMSR.bin`.
@@ -416,35 +471,7 @@ impl Drop for PawnIoCpuTempReader {
 impl PawnIoCpuTempReader {
     /// Opens `\Device\PawnIO` and loads `IntelMSR.bin` if both driver and verified module exist.
     pub fn open() -> Option<Self> {
-        let module_path = find_intel_msr_module()?;
-        if is_reparse_point(&module_path) {
-            tracing::warn!(
-                path = %module_path.display(),
-                "Refusing to load IntelMSR.bin from reparse point"
-            );
-            return None;
-        }
-        let meta = fs::metadata(&module_path).ok()?;
-        if meta.len() == 0 || meta.len() > 4 * 1024 * 1024 {
-            tracing::warn!(
-                path = %module_path.display(),
-                len = meta.len(),
-                "Refusing to load IntelMSR.bin with invalid size"
-            );
-            return None;
-        }
-        let blob = fs::read(&module_path).ok()?;
-        if blob.is_empty() {
-            return None;
-        }
-        let system_mod_dir = paths::program_files_dir().join("PawnIO").join("modules");
-        if !module_path.starts_with(&system_mod_dir) && sha256_hex(&blob) != INTEL_MSR_BIN_SHA256 {
-            tracing::warn!(
-                path = %module_path.display(),
-                "Refusing to load IntelMSR.bin failing SHA-256 check"
-            );
-            return None;
-        }
+        let (module_path, blob) = find_intel_msr_module_bytes()?;
 
         let wide_path: Vec<u16> = PAWNIO_DEVICE_PATH
             .encode_utf16()
@@ -653,5 +680,31 @@ mod tests {
             ),
             SignerCheckResult::Rejected(_)
         ));
+    }
+
+    #[test]
+    fn read_verified_module_with_sha_enforces_hash_and_non_empty() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("omvix_pawnio_mod_test_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let mod_path = dir.join("IntelMSR.bin");
+
+        let payload = b"verified-pawnio-module-bytes";
+        fs::write(&mod_path, payload).unwrap();
+        let good_sha = sha256_hex(payload);
+
+        assert_eq!(
+            read_verified_module_with_sha(&mod_path, &good_sha).as_deref(),
+            Some(payload.as_slice())
+        );
+        assert!(read_verified_module_with_sha(&mod_path, &"0".repeat(64)).is_none());
+
+        fs::write(&mod_path, b"").unwrap();
+        assert!(read_verified_module_with_sha(&mod_path, &sha256_hex(b"")).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -246,17 +246,17 @@ fn render_step_autostart(
     ui.label(i18n.t("wizard.step2_desc"));
     ui.add_space(6.0);
 
+    let mut next_autostart = cfg.general.start_with_windows;
     if feature_toggle_button(
         ui,
         &i18n.t("wizard.autostart_toggle"),
-        &mut cfg.general.start_with_windows,
+        &mut next_autostart,
         &i18n.t("common.enabled"),
         t,
     )
     .changed()
     {
-        on_save();
-        on_cmd(WorkerCommand::SetAutostart(cfg.general.start_with_windows));
+        on_cmd(WorkerCommand::SetAutostart(next_autostart));
     }
 
     ui.add_space(4.0);

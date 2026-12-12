@@ -834,12 +834,14 @@ fn integration_change_history_and_undo_reverts_hardware_and_syncs_config() {
             .id
     };
 
+    let rev_before_undo = state.lock().unwrap().synced_config_rev;
+
     // Undo latest (KeyboardLighting -> back to default 100% / enabled)
     engine.handle_command(WorkerCommand::UndoLastChange, &tx, &None, &visible);
     {
         let st = state.lock().unwrap();
         assert_eq!(st.change_history.len(), 4);
-        assert_eq!(st.synced_config_rev, 1);
+        assert_eq!(st.synced_config_rev, rev_before_undo + 1);
         assert_eq!(
             st.synced_config.as_ref().unwrap().lighting.brightness_pct,
             LightingConfig::default().brightness_pct
@@ -856,7 +858,7 @@ fn integration_change_history_and_undo_reverts_hardware_and_syncs_config() {
     {
         let st = state.lock().unwrap();
         assert_eq!(st.change_history.len(), 3);
-        assert_eq!(st.synced_config_rev, 2);
+        assert_eq!(st.synced_config_rev, rev_before_undo + 2);
         assert_eq!(
             st.synced_config
                 .as_ref()
@@ -1567,9 +1569,10 @@ fn integration_set_fan_mode_blocked_while_thermal_guard_active() {
         },
         ..Default::default()
     };
+    let mut cfg = AppConfig::default();
+    cfg.thermal_fan.guard_allow_auto_override = false;
     let rig = MockRig::new(hot_state);
-    let (mut engine, state) =
-        make_test_engine(&rig, AppConfig::default(), "8C99", true, None, dir.path());
+    let (mut engine, state) = make_test_engine(&rig, cfg, "8C99", true, None, dir.path());
 
     for t in [0.0, 4.0, 8.0, 10.5] {
         engine.poll_telemetry_step(t, true, true, false);
@@ -1579,6 +1582,26 @@ fn integration_set_fan_mode_blocked_while_thermal_guard_active() {
 
     let (tx, _rx) = mpsc::channel();
     let visible = Arc::new(AtomicBool::new(true));
+
+    // Manual is blocked while guard is active
+    engine.handle_command(
+        WorkerCommand::SetFanMode {
+            mode: FanMode::Manual,
+            gpu_mode: Some(FanMode::Manual),
+            manual_speed_pct: Some(45),
+            gpu_manual_speed_pct: Some(45),
+        },
+        &tx,
+        &None,
+        &visible,
+    );
+    assert_eq!(
+        rig.inner.lock().unwrap().dual_fan_writes.len(),
+        writes_before
+    );
+    assert!(state.lock().unwrap().thermal_guard_active);
+
+    // Auto is blocked too when guard_allow_auto_override == false
     engine.handle_command(
         WorkerCommand::SetFanMode {
             mode: FanMode::Auto,
@@ -1590,13 +1613,63 @@ fn integration_set_fan_mode_blocked_while_thermal_guard_active() {
         &None,
         &visible,
     );
-
     assert_eq!(
         rig.inner.lock().unwrap().dual_fan_writes.len(),
         writes_before
     );
-    assert_eq!(engine.cfg.thermal_fan.fan_mode, FanMode::Auto);
     assert!(state.lock().unwrap().thermal_guard_active);
+
+    // Enabling guard_allow_auto_override allows switching back to BIOS Auto immediately
+    engine.cfg.thermal_fan.guard_allow_auto_override = true;
+    engine.handle_command(
+        WorkerCommand::SetFanMode {
+            mode: FanMode::Auto,
+            gpu_mode: Some(FanMode::Auto),
+            manual_speed_pct: None,
+            gpu_manual_speed_pct: None,
+        },
+        &tx,
+        &None,
+        &visible,
+    );
+    assert_eq!(rig.inner.lock().unwrap().fan_mode, FanMode::Auto);
+    assert!(!state.lock().unwrap().thermal_guard_active);
+}
+
+#[test]
+fn integration_disabling_thermal_guard_releases_active_emergency_max() {
+    let dir = TempDirGuard::create("disable_guard_release");
+    let hot_state = MockHardwareState {
+        telemetry_snap: TelemetrySnapshot {
+            cpu_temp_c: Some(96.0),
+            gpu_temp_c: Some(72.0),
+            chassis_temp_c: Some(41.0),
+            fan_rpms: vec![2400, 2400],
+            fan_max_rpms: vec![5200, 5200],
+            ac_connected: Some(true),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut cfg = AppConfig::default();
+    cfg.thermal_fan.fan_mode = FanMode::CustomCurve;
+    cfg.thermal_fan.gpu_fan_mode = FanMode::CustomCurve;
+    let rig = MockRig::new(hot_state);
+    let (mut engine, state) = make_test_engine(&rig, cfg.clone(), "8C99", true, None, dir.path());
+
+    for t in [0.0, 4.0, 8.0, 10.5] {
+        engine.poll_telemetry_step(t, true, true, false);
+    }
+    assert!(state.lock().unwrap().thermal_guard_active);
+    assert_eq!(rig.inner.lock().unwrap().fan_mode, FanMode::Max);
+
+    cfg.thermal_fan.guard_enabled = false;
+    let (tx, _rx) = mpsc::channel();
+    let visible = Arc::new(AtomicBool::new(true));
+    engine.handle_command(WorkerCommand::UpdateConfig(cfg), &tx, &None, &visible);
+
+    assert!(!state.lock().unwrap().thermal_guard_active);
+    assert_eq!(rig.inner.lock().unwrap().fan_mode, FanMode::CustomCurve);
 }
 
 #[test]
@@ -2000,4 +2073,274 @@ fn integration_custom_curve_smoothing_raw_guard_priority_and_wmi_deadband() {
     }
     assert!(state.lock().unwrap().thermal_guard_active);
     assert_eq!(rig.inner.lock().unwrap().fan_mode, FanMode::Max);
+}
+
+#[test]
+fn integration_manual_override_sticks_during_active_app_profile_and_restores_on_exit() {
+    let dir = TempDirGuard::create("manual_override_app_profile");
+    let mock = MockHardwareState {
+        running_exes_lower: ["game.exe".to_string()].into_iter().collect(),
+        ..Default::default()
+    };
+    let rig = MockRig::new(mock);
+
+    let mut cfg = AppConfig::default();
+    cfg.app_profiles.enabled = true;
+    cfg.app_profiles.rules = vec![omvix_core::app_profiles::AppProfileRule {
+        id: "r_game".into(),
+        name: "Game".into(),
+        exe_name: "game.exe".into(),
+        enabled: true,
+        performance_mode: PerformanceMode::Performance,
+        fan_mode: Some(FanMode::Max),
+        ..Default::default()
+    }];
+
+    let (mut engine, state) = make_test_engine(&rig, cfg, "8C99", true, None, dir.path());
+    let (tx, _rx) = mpsc::channel();
+    let visible = Arc::new(AtomicBool::new(true));
+
+    assert!(engine.poll_app_profiles_step());
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.active_app_profile_id.as_deref(), Some("r_game"));
+        assert!(!st.active_app_profile_overridden);
+        assert_eq!(st.effective_performance_mode, PerformanceMode::Performance);
+        assert_eq!(st.effective_fan_mode, FanMode::Max);
+    }
+
+    // Manual override while app profile is active
+    engine.handle_command(
+        WorkerCommand::SetPerformanceMode(PerformanceMode::Quiet),
+        &tx,
+        &None,
+        &visible,
+    );
+    engine.handle_command(
+        WorkerCommand::SetFanMode {
+            mode: FanMode::Manual,
+            gpu_mode: Some(FanMode::Manual),
+            manual_speed_pct: Some(60),
+            gpu_manual_speed_pct: Some(60),
+        },
+        &tx,
+        &None,
+        &visible,
+    );
+    {
+        let st = state.lock().unwrap();
+        assert!(st.active_app_profile_overridden);
+        assert_eq!(st.effective_performance_mode, PerformanceMode::Quiet);
+        assert_eq!(st.effective_fan_mode, FanMode::Manual);
+    }
+
+    // Subsequent app profile + telemetry polls must keep manual overrides intact
+    assert!(!engine.poll_app_profiles_step());
+    engine.poll_telemetry_step(2.0, false, false, true);
+    {
+        let g = rig.inner.lock().unwrap();
+        assert_eq!(g.perf_mode, PerformanceMode::Quiet);
+        assert_eq!(g.fan_mode, FanMode::Manual);
+    }
+
+    // Once app exits (2 debounce misses), baseline is restored and override flag clears
+    rig.inner.lock().unwrap().running_exes_lower.clear();
+    assert!(!engine.poll_app_profiles_step());
+    assert!(engine.poll_app_profiles_step());
+    {
+        let st = state.lock().unwrap();
+        assert!(st.active_app_profile.is_none());
+        assert!(!st.active_app_profile_overridden);
+        assert_eq!(st.effective_performance_mode, PerformanceMode::Balanced);
+        assert_eq!(st.effective_fan_mode, FanMode::Auto);
+    }
+    let g = rig.inner.lock().unwrap();
+    assert_eq!(g.perf_mode, PerformanceMode::Balanced);
+    assert_eq!(g.fan_mode, FanMode::Auto);
+}
+
+#[test]
+fn integration_restore_fan_on_startup_false_leaves_bios_auto_and_keeps_curves() {
+    let dir = TempDirGuard::create("startup_fan_restore_false");
+    let rig = MockRig::new(MockHardwareState::default());
+
+    let mut cfg = AppConfig::default();
+    let custom_curve = FanCurve::preset_aggressive();
+    cfg.thermal_fan.fan_mode = FanMode::CustomCurve;
+    cfg.thermal_fan.gpu_fan_mode = FanMode::Manual;
+    cfg.thermal_fan.custom_curve = custom_curve.clone();
+    cfg.thermal_fan.restore_fan_on_startup = false;
+
+    let (mut engine, state) = make_test_engine(&rig, cfg, "8C99", true, None, dir.path());
+    engine.apply_startup_saved_settings();
+
+    assert!(rig.inner.lock().unwrap().dual_fan_writes.is_empty());
+    assert_eq!(engine.cfg.thermal_fan.fan_mode, FanMode::Auto);
+    assert_eq!(engine.cfg.thermal_fan.gpu_fan_mode, FanMode::Auto);
+    assert_eq!(engine.cfg.thermal_fan.custom_curve, custom_curve);
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.effective_fan_mode, FanMode::Auto);
+    assert_eq!(st.effective_gpu_fan_mode, FanMode::Auto);
+    let synced = st.synced_config.as_ref().expect("synced config published");
+    assert_eq!(synced.thermal_fan.fan_mode, FanMode::Auto);
+    assert!(!synced.thermal_fan.restore_fan_on_startup);
+}
+
+#[test]
+fn integration_failed_or_blocked_hw_writes_do_not_commit_config_and_publish_revert() {
+    let dir = TempDirGuard::create("non_optimistic_safe_block");
+    let rig = MockRig::new(MockHardwareState::default());
+    let mut cfg = AppConfig::default();
+    cfg.battery.enabled = false;
+    cfg.battery.stop_threshold_pct = 80;
+    cfg.lighting.enabled = true;
+    cfg.lighting.brightness_pct = 75;
+
+    let (mut engine, state) = make_test_engine(
+        &rig,
+        cfg,
+        "8C99",
+        true,
+        Some(SafeModeReason::CliFlag),
+        dir.path(),
+    );
+    let (tx, _rx) = mpsc::channel();
+    let visible = Arc::new(AtomicBool::new(true));
+
+    let mut blocked_bat = engine.cfg.battery.clone();
+    blocked_bat.enabled = true;
+    blocked_bat.stop_threshold_pct = 60;
+    blocked_bat.mode = BatteryChargeMode::Inhibit;
+
+    let mut blocked_light = engine.cfg.lighting.clone();
+    blocked_light.enabled = false;
+    blocked_light.brightness_pct = 10;
+
+    engine.handle_command(
+        WorkerCommand::SetPerformanceMode(PerformanceMode::Performance),
+        &tx,
+        &None,
+        &visible,
+    );
+    engine.handle_command(
+        WorkerCommand::SetFanMode {
+            mode: FanMode::Manual,
+            gpu_mode: Some(FanMode::Manual),
+            manual_speed_pct: Some(90),
+            gpu_manual_speed_pct: Some(90),
+        },
+        &tx,
+        &None,
+        &visible,
+    );
+    engine.handle_command(
+        WorkerCommand::ApplyBatteryConfig(blocked_bat),
+        &tx,
+        &None,
+        &visible,
+    );
+    engine.handle_command(
+        WorkerCommand::ApplyLightingConfig(blocked_light),
+        &tx,
+        &None,
+        &visible,
+    );
+
+    assert_eq!(
+        engine.cfg.thermal_fan.performance_mode,
+        PerformanceMode::Balanced
+    );
+    assert_eq!(engine.cfg.thermal_fan.fan_mode, FanMode::Auto);
+    assert!(!engine.cfg.battery.enabled);
+    assert_eq!(engine.cfg.battery.stop_threshold_pct, 80);
+    assert!(engine.cfg.lighting.enabled);
+    assert_eq!(engine.cfg.lighting.brightness_pct, 75);
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.synced_config_rev, 4);
+    let synced = st.synced_config.as_ref().expect("revert config published");
+    assert_eq!(
+        synced.thermal_fan.performance_mode,
+        PerformanceMode::Balanced
+    );
+    assert!(!synced.battery.enabled);
+    assert!(synced.lighting.enabled);
+}
+
+#[test]
+fn coalesce_worker_commands_handles_poll_external_and_config_payloads_without_oob() {
+    let b1 = BatteryConfig {
+        stop_threshold_pct: 60,
+        ..Default::default()
+    };
+    let b2 = BatteryConfig {
+        stop_threshold_pct: 80,
+        ..Default::default()
+    };
+
+    let l1 = LightingConfig {
+        brightness_pct: 20,
+        ..Default::default()
+    };
+    let l2 = LightingConfig {
+        brightness_pct: 90,
+        ..Default::default()
+    };
+
+    let out = coalesce_worker_commands(vec![
+        WorkerCommand::PollExternalHardwareState,
+        WorkerCommand::ApplyBatteryConfig(b1),
+        WorkerCommand::ApplyLightingConfig(l1),
+        WorkerCommand::PollExternalHardwareState,
+        WorkerCommand::ApplyBatteryConfig(b2),
+        WorkerCommand::ApplyLightingConfig(l2),
+    ]);
+    assert_eq!(out.len(), 3);
+    assert!(matches!(out[0], WorkerCommand::PollExternalHardwareState));
+    assert!(matches!(
+        &out[1],
+        WorkerCommand::ApplyBatteryConfig(b) if b.stop_threshold_pct == 80
+    ));
+    assert!(matches!(
+        &out[2],
+        WorkerCommand::ApplyLightingConfig(l) if l.brightness_pct == 90
+    ));
+}
+
+#[test]
+fn integration_toggle_overlay_flips_state_and_publishes_synced_config() {
+    let dir = TempDirGuard::create("toggle_overlay");
+    let rig = MockRig::new(MockHardwareState::default());
+    let (mut engine, state) =
+        make_test_engine(&rig, AppConfig::default(), "8C99", true, None, dir.path());
+    assert!(!engine.cfg.overlay.enabled);
+
+    let (tx, _rx) = mpsc::channel();
+    let visible = Arc::new(AtomicBool::new(false));
+
+    engine.handle_command(WorkerCommand::ToggleOverlay, &tx, &None, &visible);
+    assert!(engine.cfg.overlay.enabled);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.synced_config_rev, 1);
+        assert!(st.synced_config.as_ref().unwrap().overlay.enabled);
+    }
+
+    engine.handle_command(WorkerCommand::ToggleOverlay, &tx, &None, &visible);
+    assert!(!engine.cfg.overlay.enabled);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.synced_config_rev, 2);
+        assert!(!st.synced_config.as_ref().unwrap().overlay.enabled);
+    }
+
+    // Barrier semantics: rapid ToggleOverlay presses must not be dropped/coalesced away.
+    let out = coalesce_worker_commands(vec![
+        WorkerCommand::ToggleOverlay,
+        WorkerCommand::ToggleOverlay,
+    ]);
+    assert_eq!(out.len(), 2);
+    assert!(matches!(out[0], WorkerCommand::ToggleOverlay));
+    assert!(matches!(out[1], WorkerCommand::ToggleOverlay));
 }

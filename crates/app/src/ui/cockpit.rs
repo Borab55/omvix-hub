@@ -5,7 +5,7 @@ use crate::theme::{
     saved_pill_chip, section_title, section_toggle_button, status_badge, status_err, status_ok,
     status_warn, tile_button, undo_text_button, ColorButtonStyle, SavedChipAction, TileIcon,
 };
-use crate::ui::lighting_display::{apply_lighting_profile, is_lighting_profile_active};
+use crate::ui::lighting_display::{apply_lighting_profile_to, is_lighting_profile_active};
 use crate::ui::{control_committed, Drawer, ExtraSubTab, FansPowerSubTab};
 use crate::worker::{SharedState, WorkerCommand};
 use egui::{Color32, RichText, Slider, Ui};
@@ -91,19 +91,11 @@ pub fn render(
                 .strong()
                 .color(accent),
         );
-        if let Some(model) = st
+        let model = st
             .diagnostics
             .as_ref()
             .map(|d| d.identity.model.trim())
-            .filter(|m| !m.is_empty())
-        {
-            let short_model = if model.chars().count() > 26 {
-                format!("— {}...", model.chars().take(23).collect::<String>())
-            } else {
-                format!("— {model}")
-            };
-            ui.label(RichText::new(short_model).size(12.0).color(muted_c));
-        }
+            .filter(|m| !m.is_empty());
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if !st.security.is_admin && clickable_status_badge(ui, "Admin ?", warn_c).clicked() {
@@ -146,6 +138,22 @@ pub fn render(
                     .clicked()
                 {
                     actions.open_updates = true;
+                }
+            }
+
+            if let Some(model) = model {
+                if ui.available_width() > 24.0 {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("— {model}"))
+                                    .size(12.0)
+                                    .color(muted_c),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(model);
+                    });
                 }
             }
         });
@@ -318,7 +326,25 @@ pub fn render(
                         } else {
                             prof_name.clone()
                         };
-                        if clickable_status_badge(ui, &short_name, ok_c).clicked() {
+                        let badge_text = if st.active_app_profile_overridden {
+                            format!("{short_name}*")
+                        } else {
+                            short_name
+                        };
+                        let badge_color = if st.active_app_profile_overridden {
+                            warn_c
+                        } else {
+                            ok_c
+                        };
+                        let mut badge_resp = clickable_status_badge(ui, &badge_text, badge_color);
+                        if st.active_app_profile_overridden {
+                            badge_resp =
+                                badge_resp.on_hover_text(i18n.t_fmt(
+                                    "profiles.manual_override_tooltip",
+                                    &[("name", prof_name)],
+                                ));
+                        }
+                        if badge_resp.clicked() {
                             actions.open_profiles = true;
                         }
                     }
@@ -400,8 +426,6 @@ pub fn render(
                         if mode_tile_button(ui, icon, &label, selected, Some(border_c), w, 46.0, t)
                             .clicked()
                         {
-                            cfg.thermal_fan.performance_mode = mode;
-                            on_save();
                             on_cmd(WorkerCommand::SetPerformanceMode(mode));
                         }
                     }
@@ -528,9 +552,6 @@ pub fn render(
                         if mode_tile_button(ui, icon, &label, selected, Some(border_c), w, 46.0, t)
                             .clicked()
                         {
-                            cfg.thermal_fan.fan_mode = mode;
-                            cfg.thermal_fan.gpu_fan_mode = mode;
-                            on_save();
                             let cpu_pct = cfg.thermal_fan.manual_speed_pct;
                             let gpu_pct = if cfg.thermal_fan.link_cpu_gpu_fans {
                                 cpu_pct
@@ -558,9 +579,6 @@ pub fn render(
                                     .suffix("%"),
                             );
                             if control_committed(ui, "cockpit_manual_linked_fan", &resp) {
-                                cfg.thermal_fan.gpu_manual_speed_pct =
-                                    cfg.thermal_fan.manual_speed_pct;
-                                on_save();
                                 on_cmd(WorkerCommand::SetFanMode {
                                     mode: FanMode::Manual,
                                     gpu_mode: Some(FanMode::Manual),
@@ -579,7 +597,6 @@ pub fn render(
                                         .suffix("%"),
                                 );
                                 if control_committed(ui, "cockpit_manual_cpu_fan", &resp) {
-                                    on_save();
                                     on_cmd(WorkerCommand::SetFanMode {
                                         mode: FanMode::Manual,
                                         gpu_mode: Some(cfg.thermal_fan.gpu_fan_mode),
@@ -600,7 +617,6 @@ pub fn render(
                                         .suffix("%"),
                                 );
                                 if control_committed(ui, "cockpit_manual_gpu_fan", &resp) {
-                                    on_save();
                                     on_cmd(WorkerCommand::SetFanMode {
                                         mode: cfg.thermal_fan.fan_mode,
                                         gpu_mode: Some(FanMode::Manual),
@@ -737,11 +753,10 @@ pub fn render(
                         };
                         let selected = is_profile_active(cfg, &preset) && !travel_active;
                         if tile_button(ui, short_label, selected, pw, 25.0, t).clicked() {
-                            cfg.battery.clear_travel_charge();
-                            apply_battery_profile(cfg, &preset);
-                            on_save();
-                            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                            on_cmd(WorkerCommand::ApplyBatteryNow);
+                            let mut next_bat = cfg.battery.clone();
+                            next_bat.clear_travel_charge();
+                            apply_battery_profile_to(&mut next_bat, &preset);
+                            on_cmd(WorkerCommand::ApplyBatteryConfig(next_bat));
                         }
                     }
                     let t_label = i18n.t("cockpit.travel_short");
@@ -749,14 +764,13 @@ pub fn render(
                         .on_hover_text(i18n.t("cockpit.travel_short_tooltip"))
                         .clicked()
                     {
+                        let mut next_bat = cfg.battery.clone();
                         if travel_active {
-                            cfg.battery.clear_travel_charge();
+                            next_bat.clear_travel_charge();
                         } else {
-                            cfg.battery.enable_travel_charge(now_utc);
+                            next_bat.enable_travel_charge(now_utc);
                         }
-                        on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                        on_cmd(WorkerCommand::ApplyBatteryNow);
+                        on_cmd(WorkerCommand::ApplyBatteryConfig(next_bat));
                     }
                 });
 
@@ -791,10 +805,9 @@ pub fn render(
                         }
                     });
                     if let Some(custom) = apply_custom {
-                        apply_battery_profile(cfg, &custom);
-                        on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                        on_cmd(WorkerCommand::ApplyBatteryNow);
+                        let mut next_bat = cfg.battery.clone();
+                        apply_battery_profile_to(&mut next_bat, &custom);
+                        on_cmd(WorkerCommand::ApplyBatteryConfig(next_bat));
                     }
                     if let Some(idx) = delete_idx {
                         let removed = cfg.battery.custom_profiles.remove(idx);
@@ -814,18 +827,19 @@ pub fn render(
                 ui.set_width(card_inner_w);
                 ui.set_max_width(card_inner_w);
                 ui.horizontal(|ui| {
+                    let mut next_enabled = cfg.lighting.enabled;
                     if section_toggle_button(
                         ui,
                         &i18n.t("home.quick_keyboard"),
-                        &mut cfg.lighting.enabled,
+                        &mut next_enabled,
                         &i18n.t("common.enabled"),
                         t,
                     )
                     .changed()
                     {
-                        on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                        on_cmd(WorkerCommand::ApplyLighting);
+                        let mut next_light = cfg.lighting.clone();
+                        next_light.enabled = next_enabled;
+                        on_cmd(WorkerCommand::ApplyLightingConfig(next_light));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -859,9 +873,7 @@ pub fn render(
                             cfg.lighting.active_profile_id = None;
                         }
                         if control_committed(ui, "cockpit_kbd_color", &resp) {
-                            on_save();
-                            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                            on_cmd(WorkerCommand::ApplyLighting);
+                            on_cmd(WorkerCommand::ApplyLightingConfig(cfg.lighting.clone()));
                         }
                     });
                 });
@@ -875,10 +887,9 @@ pub fn render(
                         if lighting_swatch_button(ui, &preset.zones, selected, &preset.name, t)
                             .clicked()
                         {
-                            apply_lighting_profile(cfg, &preset);
-                            on_save();
-                            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                            on_cmd(WorkerCommand::ApplyLighting);
+                            let mut next_light = cfg.lighting.clone();
+                            apply_lighting_profile_to(&mut next_light, &preset);
+                            on_cmd(WorkerCommand::ApplyLightingConfig(next_light));
                         }
                     }
                     if !cfg.lighting.custom_profiles.is_empty() {
@@ -903,10 +914,9 @@ pub fn render(
                             }
                         }
                         if let Some(custom) = apply_prof {
-                            apply_lighting_profile(cfg, &custom);
-                            on_save();
-                            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                            on_cmd(WorkerCommand::ApplyLighting);
+                            let mut next_light = cfg.lighting.clone();
+                            apply_lighting_profile_to(&mut next_light, &custom);
+                            on_cmd(WorkerCommand::ApplyLightingConfig(next_light));
                         }
                         if let Some(idx) = delete_idx {
                             let removed = cfg.lighting.custom_profiles.remove(idx);
@@ -929,9 +939,7 @@ pub fn render(
                         cfg.lighting.active_profile_id = None;
                     }
                     if control_committed(ui, "cockpit_kbd_brightness", &resp) {
-                        on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                        on_cmd(WorkerCommand::ApplyLighting);
+                        on_cmd(WorkerCommand::ApplyLightingConfig(cfg.lighting.clone()));
                     }
                 });
             });
@@ -1042,12 +1050,20 @@ fn equal_tile_width(avail: f32, count: usize, spacing: f32) -> f32 {
     ((avail - spacing * (n - 1.0)) / n).floor().max(36.0)
 }
 
+pub fn apply_battery_profile_to(
+    bat: &mut omvix_core::config::BatteryConfig,
+    profile: &BatteryProfile,
+) {
+    bat.enabled = profile.enabled;
+    bat.stop_threshold_pct = profile.stop_threshold_pct;
+    bat.start_threshold_pct = profile.start_threshold_pct;
+    bat.mode = profile.mode;
+    bat.active_profile_id = Some(profile.id.clone());
+}
+
+#[allow(dead_code)]
 pub fn apply_battery_profile(cfg: &mut AppConfig, profile: &BatteryProfile) {
-    cfg.battery.enabled = profile.enabled;
-    cfg.battery.stop_threshold_pct = profile.stop_threshold_pct;
-    cfg.battery.start_threshold_pct = profile.start_threshold_pct;
-    cfg.battery.mode = profile.mode;
-    cfg.battery.active_profile_id = Some(profile.id.clone());
+    apply_battery_profile_to(&mut cfg.battery, profile);
 }
 
 pub fn is_profile_active(cfg: &AppConfig, profile: &BatteryProfile) -> bool {

@@ -23,6 +23,7 @@ pub enum HotkeyBindStatus {
 #[derive(Debug, Default, Clone)]
 pub struct HotkeysDraftState {
     pub capturing_shortcut: bool,
+    pub capture_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +31,38 @@ pub enum ShortcutCaptureResult {
     None,
     Preview(String),
     Captured(String),
+    RejectedNeedsModifier(String),
     Cancelled,
+}
+
+fn is_function_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::F1
+            | Key::F2
+            | Key::F3
+            | Key::F4
+            | Key::F5
+            | Key::F6
+            | Key::F7
+            | Key::F8
+            | Key::F9
+            | Key::F10
+            | Key::F11
+            | Key::F12
+            | Key::F13
+            | Key::F14
+            | Key::F15
+            | Key::F16
+            | Key::F17
+            | Key::F18
+            | Key::F19
+            | Key::F20
+            | Key::F21
+            | Key::F22
+            | Key::F23
+            | Key::F24
+    )
 }
 
 fn format_modifiers(modifiers: Modifiers) -> Vec<&'static str> {
@@ -142,7 +174,15 @@ pub fn evaluate_shortcut_capture(
             if let Some(token) = key_to_shortcut_token(*key) {
                 let mut parts = format_modifiers(*modifiers);
                 parts.push(token);
-                return ShortcutCaptureResult::Captured(parts.join("+"));
+                let combo = parts.join("+");
+                let has_non_shift_mod = modifiers.ctrl
+                    || modifiers.alt
+                    || modifiers.mac_cmd
+                    || (modifiers.command && !modifiers.ctrl);
+                if !is_function_key(*key) && !has_non_shift_mod {
+                    return ShortcutCaptureResult::RejectedNeedsModifier(combo);
+                }
+                return ShortcutCaptureResult::Captured(combo);
             }
         }
     }
@@ -307,11 +347,16 @@ pub fn render(
                 ShortcutCaptureResult::Captured(combo) => {
                     cfg.hotkeys.global_toggle_shortcut = combo;
                     draft.capturing_shortcut = false;
+                    draft.capture_error = None;
                     on_save();
                     on_rebind_hotkeys();
                 }
+                ShortcutCaptureResult::RejectedNeedsModifier(_) => {
+                    draft.capture_error = Some(i18n.t("hotkeys.modifier_required_hint"));
+                }
                 ShortcutCaptureResult::Cancelled => {
                     draft.capturing_shortcut = false;
+                    draft.capture_error = None;
                 }
                 ShortcutCaptureResult::Preview(prev) => {
                     live_preview = Some(prev);
@@ -363,6 +408,7 @@ pub fn render(
                 .interact(egui::Sense::click());
             if box_resp.clicked() {
                 draft.capturing_shortcut = !draft.capturing_shortcut;
+                draft.capture_error = None;
             }
 
             let record_label = if draft.capturing_shortcut {
@@ -372,12 +418,14 @@ pub fn render(
             };
             if pill_button(ui, &record_label, draft.capturing_shortcut, t).clicked() {
                 draft.capturing_shortcut = !draft.capturing_shortcut;
+                draft.capture_error = None;
             }
 
             if !cfg.hotkeys.global_toggle_shortcut.trim().is_empty()
                 && ui.button(i18n.t("hotkeys.clear_btn")).clicked()
             {
                 draft.capturing_shortcut = false;
+                draft.capture_error = None;
                 cfg.hotkeys.global_toggle_shortcut.clear();
                 on_save();
                 on_rebind_hotkeys();
@@ -408,6 +456,7 @@ pub fn render(
                     for alt in ["Ctrl+Alt+O", "Ctrl+Shift+F12", "Alt+F12"] {
                         if ui.small_button(alt).clicked() {
                             draft.capturing_shortcut = false;
+                            draft.capture_error = None;
                             cfg.hotkeys.global_toggle_shortcut = alt.to_string();
                             on_save();
                             on_rebind_hotkeys();
@@ -420,6 +469,10 @@ pub fn render(
                 ui.colored_label(err_c, RichText::new(msg).size(12.0));
             }
             HotkeyBindStatus::Disabled | HotkeyBindStatus::Bound(_) => {}
+        }
+        if let Some(ref err_msg) = draft.capture_error {
+            ui.add_space(4.0);
+            ui.colored_label(err_c, RichText::new(err_msg).size(12.0));
         }
         ui.add_space(4.0);
         ui.weak(i18n.t("hotkeys.capture_hint"));
@@ -491,6 +544,60 @@ mod tests {
         assert_eq!(
             preview,
             ShortcutCaptureResult::Preview("Ctrl+Shift+...".to_string())
+        );
+
+        let bare_o = vec![egui::Event::Key {
+            key: Key::O,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }];
+        assert_eq!(
+            evaluate_shortcut_capture(&bare_o, Modifiers::NONE),
+            ShortcutCaptureResult::RejectedNeedsModifier("O".to_string())
+        );
+
+        let shift_o = vec![egui::Event::Key {
+            key: Key::O,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+        }];
+        assert_eq!(
+            evaluate_shortcut_capture(&shift_o, Modifiers::NONE),
+            ShortcutCaptureResult::RejectedNeedsModifier("Shift+O".to_string())
+        );
+
+        let bare_f9 = vec![egui::Event::Key {
+            key: Key::F9,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }];
+        assert_eq!(
+            evaluate_shortcut_capture(&bare_f9, Modifiers::NONE),
+            ShortcutCaptureResult::Captured("F9".to_string())
+        );
+
+        let shift_f10 = vec![egui::Event::Key {
+            key: Key::F10,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+        }];
+        assert_eq!(
+            evaluate_shortcut_capture(&shift_f10, Modifiers::NONE),
+            ShortcutCaptureResult::Captured("Shift+F10".to_string())
         );
     }
 }

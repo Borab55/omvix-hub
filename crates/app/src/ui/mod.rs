@@ -6,6 +6,7 @@ pub mod diagnostics;
 pub mod hotkeys;
 pub mod lighting_display;
 pub mod monitor;
+pub mod overlay;
 pub mod performance;
 pub mod profiles;
 pub mod settings;
@@ -37,6 +38,26 @@ impl Drawer {
             Self::Battery => Self::FansPower,
             Self::Extra => Self::Battery,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MonitorSubTab {
+    #[default]
+    LiveCharts,
+    Overlay,
+}
+
+impl MonitorSubTab {
+    pub fn next(self) -> Self {
+        match self {
+            Self::LiveCharts => Self::Overlay,
+            Self::Overlay => Self::LiveCharts,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        self.next()
     }
 }
 
@@ -217,6 +238,10 @@ mod tests {
         assert_eq!(Drawer::Extra.next(), Drawer::Monitor);
         assert_eq!(Drawer::Monitor.prev(), Drawer::Extra);
         assert_eq!(Drawer::FansPower.prev(), Drawer::Monitor);
+
+        assert_eq!(MonitorSubTab::LiveCharts.next(), MonitorSubTab::Overlay);
+        assert_eq!(MonitorSubTab::Overlay.next(), MonitorSubTab::LiveCharts);
+        assert_eq!(MonitorSubTab::LiveCharts.prev(), MonitorSubTab::Overlay);
 
         assert_eq!(FansPowerSubTab::Cpu.next(), FansPowerSubTab::Gpu);
         assert_eq!(FansPowerSubTab::Profiles.next(), FansPowerSubTab::Cpu);

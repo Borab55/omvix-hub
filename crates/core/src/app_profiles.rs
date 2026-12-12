@@ -122,12 +122,37 @@ pub enum AppProfileTransition {
 }
 
 /// Matches running `.exe` names against configured priority-ordered rules and captures/restores
+/// Session-only record of settings manually altered by the user while an app profile is active.
+/// While a bit is set, periodic app profile / AC-DC refreshes avoid overwriting that domain until
+/// the active rule changes or the matched app exits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ManualProfileOverrides {
+    pub performance_mode: bool,
+    pub fan_mode: bool,
+    pub gpu_fan_mode: bool,
+    pub curve_preset: bool,
+    pub refresh_hz: bool,
+    pub lighting: bool,
+}
+
+impl ManualProfileOverrides {
+    pub fn any(&self) -> bool {
+        self.performance_mode
+            || self.fan_mode
+            || self.gpu_fan_mode
+            || self.curve_preset
+            || self.refresh_hz
+            || self.lighting
+    }
+}
+
 /// the user's pre-override hardware state cleanly once matched apps exit.
 #[derive(Debug, Clone, Default)]
 pub struct AppProfileEngine {
     active_rule: Option<AppProfileRule>,
     saved_baseline: Option<ProfileBaseline>,
     exit_miss_count: u8,
+    manual_overrides: ManualProfileOverrides,
 }
 
 impl AppProfileEngine {
@@ -145,10 +170,55 @@ impl AppProfileEngine {
         self.saved_baseline.as_ref()
     }
 
+    pub fn manual_overrides(&self) -> ManualProfileOverrides {
+        self.manual_overrides
+    }
+
+    pub fn is_manually_overridden(&self) -> bool {
+        self.active_rule.is_some() && self.manual_overrides.any()
+    }
+
+    pub fn mark_manual_performance_mode(&mut self) {
+        if self.active_rule.is_some() {
+            self.manual_overrides.performance_mode = true;
+        }
+    }
+
+    pub fn mark_manual_fan_mode(&mut self) {
+        if self.active_rule.is_some() {
+            self.manual_overrides.fan_mode = true;
+        }
+    }
+
+    pub fn mark_manual_gpu_fan_mode(&mut self) {
+        if self.active_rule.is_some() {
+            self.manual_overrides.gpu_fan_mode = true;
+        }
+    }
+
+    pub fn mark_manual_curve(&mut self) {
+        if self.active_rule.is_some() {
+            self.manual_overrides.curve_preset = true;
+        }
+    }
+
+    pub fn mark_manual_refresh_hz(&mut self) {
+        if self.active_rule.is_some() {
+            self.manual_overrides.refresh_hz = true;
+        }
+    }
+
+    pub fn mark_manual_lighting(&mut self) {
+        if self.active_rule.is_some() {
+            self.manual_overrides.lighting = true;
+        }
+    }
+
     pub fn reset(&mut self) {
         self.active_rule = None;
         self.saved_baseline = None;
         self.exit_miss_count = 0;
+        self.manual_overrides = ManualProfileOverrides::default();
     }
 
     pub fn update_baseline_for_ac_dc(&mut self, action: &AutoProfileAction) {
@@ -180,6 +250,7 @@ impl AppProfileEngine {
     {
         if !cfg.enabled {
             self.exit_miss_count = 0;
+            self.manual_overrides = ManualProfileOverrides::default();
             if self.active_rule.take().is_some() {
                 if let Some(baseline) = self.saved_baseline.take() {
                     return AppProfileTransition::Restore(baseline);
@@ -201,6 +272,7 @@ impl AppProfileEngine {
             if self.saved_baseline.is_none() {
                 self.saved_baseline = Some(capture_baseline());
             }
+            self.manual_overrides = ManualProfileOverrides::default();
             self.active_rule = Some(rule.clone());
             return AppProfileTransition::Activate { rule: rule.clone() };
         }
@@ -210,6 +282,7 @@ impl AppProfileEngine {
             if self.exit_miss_count >= Self::EXIT_CONFIRM_POLLS {
                 self.active_rule = None;
                 self.exit_miss_count = 0;
+                self.manual_overrides = ManualProfileOverrides::default();
                 if let Some(baseline) = self.saved_baseline.take() {
                     return AppProfileTransition::Restore(baseline);
                 }
@@ -442,5 +515,72 @@ mod tests {
             AppProfileTransition::Restore(sample_baseline())
         );
         assert!(engine.active_rule().is_none());
+    }
+
+    #[test]
+    fn manual_overrides_persist_within_active_rule_and_clear_on_switch_or_exit() {
+        let mut engine = AppProfileEngine::new();
+        let game1 = AppProfileRule {
+            id: "g1".into(),
+            name: "Game 1".into(),
+            exe_name: "game1.exe".into(),
+            performance_mode: PerformanceMode::Performance,
+            ..Default::default()
+        };
+        let game2 = AppProfileRule {
+            id: "g2".into(),
+            name: "Game 2".into(),
+            exe_name: "game2.exe".into(),
+            performance_mode: PerformanceMode::Quiet,
+            ..Default::default()
+        };
+        let cfg = AppProfilesConfig {
+            enabled: true,
+            poll_interval_secs: 3,
+            rules: vec![game1, game2],
+        };
+
+        // Marking overrides while no rule is active is a no-op.
+        engine.mark_manual_performance_mode();
+        assert!(!engine.is_manually_overridden());
+
+        assert!(matches!(
+            engine.evaluate(&cfg, &set_of(&["game1.exe"]), sample_baseline),
+            AppProfileTransition::Activate { .. }
+        ));
+        engine.mark_manual_performance_mode();
+        engine.mark_manual_fan_mode();
+        assert!(engine.is_manually_overridden());
+        assert!(engine.manual_overrides().performance_mode);
+        assert!(engine.manual_overrides().fan_mode);
+        assert!(!engine.manual_overrides().refresh_hz);
+
+        // Same rule still running keeps overrides intact.
+        assert_eq!(
+            engine.evaluate(&cfg, &set_of(&["game1.exe"]), sample_baseline),
+            AppProfileTransition::None
+        );
+        assert!(engine.is_manually_overridden());
+
+        // Switching to a different rule clears previous overrides.
+        assert!(matches!(
+            engine.evaluate(&cfg, &set_of(&["game2.exe"]), sample_baseline),
+            AppProfileTransition::Activate { .. }
+        ));
+        assert!(!engine.is_manually_overridden());
+
+        // Exit debounce clears overrides cleanly on Restore.
+        engine.mark_manual_refresh_hz();
+        assert!(engine.is_manually_overridden());
+        assert_eq!(
+            engine.evaluate(&cfg, &set_of(&[]), sample_baseline),
+            AppProfileTransition::None
+        );
+        assert!(matches!(
+            engine.evaluate(&cfg, &set_of(&[]), sample_baseline),
+            AppProfileTransition::Restore(_)
+        ));
+        assert!(!engine.is_manually_overridden());
+        assert_eq!(engine.manual_overrides(), ManualProfileOverrides::default());
     }
 }
