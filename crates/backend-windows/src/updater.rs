@@ -244,18 +244,18 @@ pub fn download_and_verify_release(release: &ReleaseInfo) -> Result<StagedUpdate
 
     let staging = resolve_staging_dir()?;
     if staging.exists() {
-        let _ = fs::remove_dir_all(&staging);
+        let _ = crate::security_fs::remove_dir_tree_no_reparse(&staging);
     }
     fs::create_dir_all(&staging)?;
     if is_reparse_point(&staging) {
-        let _ = fs::remove_dir_all(&staging);
+        let _ = crate::security_fs::remove_dir_tree_no_reparse(&staging);
         return Err(OmvixError::PermissionDenied(
             "Staging directory resolved to a reparse point".to_string(),
         ));
     }
 
     let cleanup_on_err = |dir: &Path| {
-        let _ = fs::remove_dir_all(dir);
+        let _ = crate::security_fs::remove_dir_tree_no_reparse(dir);
     };
 
     let checksum_path = staging.join("SHA256SUMS.txt");
@@ -577,10 +577,39 @@ fn replace_binary_verified(
     Ok(target_path.to_path_buf())
 }
 
+fn is_confined_staging_binary(binary_path: &Path) -> bool {
+    let Ok(staging) = resolve_staging_dir() else {
+        return false;
+    };
+    if is_reparse_point(&staging) {
+        return false;
+    }
+    path_starts_with_dir(binary_path, &staging)
+        && binary_path
+            .parent()
+            .is_some_and(|parent| path_starts_with_dir(parent, &staging) && parent == staging)
+}
+
+fn cleanup_staging_dir_if_confined(binary_path: &Path) {
+    if !is_confined_staging_binary(binary_path) {
+        return;
+    }
+    if let Some(parent) = binary_path.parent() {
+        let _ = crate::security_fs::remove_dir_tree_no_reparse(parent);
+    }
+}
+
 pub fn apply_staged_update(staged: &StagedUpdate, allow_unsigned_sha256: bool) -> Result<PathBuf> {
     if !staged.can_install(allow_unsigned_sha256) {
         return Err(OmvixError::PermissionDenied(
             "Update installation blocked by Authenticode signature policy".into(),
+        ));
+    }
+
+    // Re-check staging confinement, binary integrity, and signature right before swapping.
+    if !is_confined_staging_binary(&staged.binary_path) {
+        return Err(OmvixError::PermissionDenied(
+            "Staged update binary path is outside the confined staging directory".into(),
         ));
     }
 
@@ -594,9 +623,7 @@ pub fn apply_staged_update(staged: &StagedUpdate, allow_unsigned_sha256: bool) -
     let current_sha = sha256_hex(&bytes);
     drop(bytes);
     if !current_sha.eq_ignore_ascii_case(&staged.expected_sha256) {
-        if let Some(parent) = staged.binary_path.parent() {
-            let _ = fs::remove_dir_all(parent);
-        }
+        cleanup_staging_dir_if_confined(&staged.binary_path);
         return Err(OmvixError::PermissionDenied(format!(
             "Pre-install SHA-256 mismatch on staged binary: expected {}, got {current_sha}",
             staged.expected_sha256
@@ -613,13 +640,12 @@ pub fn apply_staged_update(staged: &StagedUpdate, allow_unsigned_sha256: bool) -
     let sig_allowed = !sig_downgraded
         && match &live_status {
             UpdateSignatureStatus::AuthenticodeValid { .. } => true,
-            UpdateSignatureStatus::UnsignedSha256Only => allow_unsigned_sha256,
+            UpdateSignatureStatus::UnpinnedSigner { .. }
+            | UpdateSignatureStatus::UnsignedSha256Only => allow_unsigned_sha256,
             UpdateSignatureStatus::Rejected(_) => false,
         };
     if !sig_allowed {
-        if let Some(parent) = staged.binary_path.parent() {
-            let _ = fs::remove_dir_all(parent);
-        }
+        cleanup_staging_dir_if_confined(&staged.binary_path);
         return Err(OmvixError::PermissionDenied(
             "Pre-install signature verification failed on staged binary".into(),
         ));
@@ -643,9 +669,7 @@ pub fn apply_staged_update(staged: &StagedUpdate, allow_unsigned_sha256: bool) -
         }
     }
 
-    if let Some(parent) = staged.binary_path.parent() {
-        let _ = fs::remove_dir_all(parent);
-    }
+    cleanup_staging_dir_if_confined(&staged.binary_path);
 
     Ok(target)
 }
@@ -679,8 +703,17 @@ pub fn cleanup_stale_update_artifacts() {
 
 pub fn open_verified_release_url(url: &str) -> Result<()> {
     validate_github_release_url(url)?;
+    let trimmed = url.trim();
+    if !trimmed
+        .to_ascii_lowercase()
+        .starts_with("https://github.com/")
+    {
+        return Err(OmvixError::Config(format!(
+            "Release browser open restricted to https://github.com/ URLs: {trimmed}"
+        )));
+    }
     Command::new(crate::paths::system_tool("explorer.exe"))
-        .arg(url)
+        .arg(trimmed)
         .spawn()?;
     Ok(())
 }
@@ -736,5 +769,27 @@ NOTAFTER=2028-01-01
         assert_eq!(fs::read(&target).unwrap(), b"new-binary-v2");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_staged_update_and_release_open_reject_outside_paths_and_non_github_urls() {
+        let outside = std::env::temp_dir().join("outside_staged_omvix.exe");
+        assert!(!is_confined_staging_binary(&outside));
+
+        let fake_hash = "b".repeat(64);
+        let staged = StagedUpdate {
+            version: "9.9.9".into(),
+            binary_path: outside,
+            expected_sha256: fake_hash.clone(),
+            verified_sha256: fake_hash,
+            signature: UpdateSignatureStatus::UnsignedSha256Only,
+            release_url: "https://github.com/borabozkus/hp-omen-hub-lite/releases".into(),
+        };
+        assert!(apply_staged_update(&staged, true).is_err());
+
+        assert!(open_verified_release_url(
+            "https://objects.githubusercontent.com/asset/123?token=foo&sig=bar"
+        )
+        .is_err());
     }
 }

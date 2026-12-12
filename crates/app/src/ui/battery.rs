@@ -4,7 +4,7 @@ use crate::theme::{
     SavedChipAction,
 };
 use crate::ui::charts::battery_health_chart;
-use crate::ui::cockpit::{apply_battery_profile, is_profile_active};
+use crate::ui::cockpit::{apply_battery_profile_to, is_profile_active};
 use crate::ui::{control_committed, open_folder_in_explorer, unique_profile_slug};
 use crate::worker::{SharedState, WorkerCommand};
 use egui::{RichText, Slider, Ui};
@@ -247,10 +247,10 @@ pub fn render(
                 let selected = is_profile_active(cfg, &preset);
                 col.vertical(|ui| {
                     if pill_button(ui, &i18n.t(title_key), selected, t).clicked() {
-                        apply_battery_profile(cfg, &preset);
-                        on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                        on_cmd(WorkerCommand::ApplyBatteryNow);
+                        let mut next_bat = cfg.battery.clone();
+                        next_bat.clear_travel_charge();
+                        apply_battery_profile_to(&mut next_bat, &preset);
+                        on_cmd(WorkerCommand::ApplyBatteryConfig(next_bat));
                     }
                     ui.weak(i18n.t(desc_key));
                     ui.add_space(4.0);
@@ -302,10 +302,9 @@ pub fn render(
             });
 
             if let Some(p) = apply_profile {
-                apply_battery_profile(cfg, &p);
-                on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                on_cmd(WorkerCommand::ApplyBatteryNow);
+                let mut next_bat = cfg.battery.clone();
+                apply_battery_profile_to(&mut next_bat, &p);
+                on_cmd(WorkerCommand::ApplyBatteryConfig(next_bat));
             }
             if let Some(idx) = delete_idx {
                 let removed = cfg.battery.custom_profiles.remove(idx);
@@ -373,12 +372,13 @@ pub fn render(
                 mode: draft.mode,
                 builtin: false,
             };
-            apply_battery_profile(cfg, &prof);
-            cfg.battery.custom_profiles.push(prof);
+            cfg.battery.custom_profiles.push(prof.clone());
             draft.profile_name.clear();
             on_save();
             on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-            on_cmd(WorkerCommand::ApplyBatteryNow);
+            let mut next_bat = cfg.battery.clone();
+            apply_battery_profile_to(&mut next_bat, &prof);
+            on_cmd(WorkerCommand::ApplyBatteryConfig(next_bat));
         }
     });
 
@@ -386,24 +386,25 @@ pub fn render(
 
     // Manual Charge Limiting & Travel Mode Card
     card_frame(t).show(ui, |ui| {
+        let mut next_enabled = cfg.battery.enabled;
         if section_toggle_button(
             ui,
             &i18n.t("battery.charge_limit"),
-            &mut cfg.battery.enabled,
+            &mut next_enabled,
             &i18n.t("common.enabled"),
             t,
         )
         .changed()
         {
-            if !cfg.battery.enabled {
-                cfg.battery.mode = BatteryChargeMode::Auto;
-            } else if cfg.battery.mode == BatteryChargeMode::Auto {
-                cfg.battery.mode = BatteryChargeMode::Inhibit;
+            let mut next_bat = cfg.battery.clone();
+            next_bat.enabled = next_enabled;
+            if !next_bat.enabled {
+                next_bat.mode = BatteryChargeMode::Auto;
+            } else if next_bat.mode == BatteryChargeMode::Auto {
+                next_bat.mode = BatteryChargeMode::Inhibit;
             }
-            cfg.battery.active_profile_id = None;
-            on_save();
-            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-            on_cmd(WorkerCommand::ApplyBatteryNow);
+            next_bat.active_profile_id = None;
+            on_cmd(WorkerCommand::ApplyBatteryConfig(next_bat));
         }
 
         ui.add_space(6.0);
@@ -415,12 +416,11 @@ pub fn render(
                 (BatteryChargeMode::Auto, "battery.mode_auto"),
             ] {
                 if pill_button(ui, &i18n.t(key), cfg.battery.mode == m, t).clicked() {
-                    cfg.battery.mode = m;
-                    cfg.battery.enabled = m != BatteryChargeMode::Auto;
-                    cfg.battery.active_profile_id = None;
-                    on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                    on_cmd(WorkerCommand::ApplyBatteryNow);
+                    let mut next_bat = cfg.battery.clone();
+                    next_bat.mode = m;
+                    next_bat.enabled = m != BatteryChargeMode::Auto;
+                    next_bat.active_profile_id = None;
+                    on_cmd(WorkerCommand::ApplyBatteryConfig(next_bat));
                 }
             }
         });
@@ -454,9 +454,7 @@ pub fn render(
             }
         });
         if commit_battery {
-            on_save();
-            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-            on_cmd(WorkerCommand::ApplyBatteryNow);
+            on_cmd(WorkerCommand::ApplyBatteryConfig(cfg.battery.clone()));
         }
 
         ui.add_space(6.0);
@@ -484,14 +482,13 @@ pub fn render(
                 i18n.t("battery.one_time_full_charge")
             };
             if pill_button(ui, &travel_btn_label, travel_active, t).clicked() {
+                let mut next_bat = cfg.battery.clone();
                 if travel_active {
-                    cfg.battery.clear_travel_charge();
+                    next_bat.clear_travel_charge();
                 } else {
-                    cfg.battery.enable_travel_charge(now_utc);
+                    next_bat.enable_travel_charge(now_utc);
                 }
-                on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                on_cmd(WorkerCommand::ApplyBatteryNow);
+                on_cmd(WorkerCommand::ApplyBatteryConfig(next_bat));
             }
         });
 

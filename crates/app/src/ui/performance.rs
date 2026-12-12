@@ -7,8 +7,10 @@ use crate::ui::control_committed;
 use crate::worker::{SharedState, WorkerCommand};
 use egui::{RichText, Slider, Ui};
 use omvix_core::thermal::{
-    effective_fan_curve_temp_c, MAX_GUARD_CPU_TEMP_C, MAX_GUARD_SUSTAIN_SECS, MIN_GUARD_CPU_TEMP_C,
-    MIN_GUARD_SUSTAIN_SECS,
+    effective_fan_curve_temp_c, ThermalGuardConfig, MAX_GUARD_CHASSIS_TEMP_C, MAX_GUARD_CPU_TEMP_C,
+    MAX_GUARD_GPU_TEMP_C, MAX_GUARD_RELEASE_HYSTERESIS_C, MAX_GUARD_SUSTAIN_SECS,
+    MIN_GUARD_CHASSIS_TEMP_C, MIN_GUARD_CPU_TEMP_C, MIN_GUARD_GPU_TEMP_C,
+    MIN_GUARD_RELEASE_HYSTERESIS_C, MIN_GUARD_SUSTAIN_SECS,
 };
 use omvix_core::{
     AppConfig, CpuBoostMode, CustomThemeConfig, FanCurve, FanCurvePoint, FanMode, GpuMode, I18n,
@@ -23,18 +25,28 @@ pub struct PerformanceDraftState {
     pub gpu_curve_status_msg: Option<(String, bool)>,
     pub pending_gpu_mode: Option<GpuMode>,
     pub gpu_reboot_dismissed: bool,
+    pub pl1_draft: Option<u16>,
+    pub pl2_draft: Option<u16>,
+    pub pl_draft_initialized: bool,
+}
+
+impl PerformanceDraftState {
+    pub fn sync_power_limits_from(&mut self, tuning: &omvix_core::config::TuningConfig) {
+        self.pl1_draft = tuning.pl1_watts;
+        self.pl2_draft = tuning.pl2_watts;
+        self.pl_draft_initialized = true;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_fan_mode_selector(
     ui: &mut Ui,
-    cfg: &mut AppConfig,
+    cfg: &AppConfig,
     effective_mode: FanMode,
     is_gpu: bool,
     i18n: &I18n,
     t: &CustomThemeConfig,
     on_cmd: &mut dyn FnMut(WorkerCommand),
-    on_save: &mut dyn FnMut(),
 ) {
     ui.horizontal_wrapped(|ui| {
         for (mode, key) in [
@@ -45,15 +57,13 @@ pub(crate) fn render_fan_mode_selector(
         ] {
             let selected = effective_mode == mode;
             if pill_button(ui, &i18n.t(key), selected, t).clicked() {
-                if cfg.thermal_fan.link_cpu_gpu_fans {
-                    cfg.thermal_fan.fan_mode = mode;
-                    cfg.thermal_fan.gpu_fan_mode = mode;
+                let (next_cpu_mode, next_gpu_mode) = if cfg.thermal_fan.link_cpu_gpu_fans {
+                    (mode, mode)
                 } else if is_gpu {
-                    cfg.thermal_fan.gpu_fan_mode = mode;
+                    (cfg.thermal_fan.fan_mode, mode)
                 } else {
-                    cfg.thermal_fan.fan_mode = mode;
-                }
-                on_save();
+                    (mode, cfg.thermal_fan.gpu_fan_mode)
+                };
                 let cpu_pct = cfg.thermal_fan.manual_speed_pct;
                 let gpu_pct = if cfg.thermal_fan.link_cpu_gpu_fans {
                     cpu_pct
@@ -61,12 +71,8 @@ pub(crate) fn render_fan_mode_selector(
                     cfg.thermal_fan.gpu_manual_speed_pct
                 };
                 on_cmd(WorkerCommand::SetFanMode {
-                    mode: cfg.thermal_fan.fan_mode,
-                    gpu_mode: Some(if cfg.thermal_fan.link_cpu_gpu_fans {
-                        cfg.thermal_fan.fan_mode
-                    } else {
-                        cfg.thermal_fan.gpu_fan_mode
-                    }),
+                    mode: next_cpu_mode,
+                    gpu_mode: Some(next_gpu_mode),
                     manual_speed_pct: Some(cpu_pct),
                     gpu_manual_speed_pct: Some(gpu_pct),
                 });
@@ -306,8 +312,6 @@ pub fn render(
             ] {
                 let selected = effective_perf == mode;
                 if pill_button(ui, &i18n.t(key), selected, t).clicked() {
-                    cfg.thermal_fan.performance_mode = mode;
-                    on_save();
                     on_cmd(WorkerCommand::SetPerformanceMode(mode));
                 }
             }
@@ -368,8 +372,6 @@ pub fn render(
                 ),
             ] {
                 if pill_button(ui, &i18n.t(key), cur_boost == mode, t).clicked() {
-                    cfg.tuning.cpu_boost_mode = Some(mode);
-                    on_save();
                     on_cmd(WorkerCommand::SetCpuBoost(mode));
                 }
             }
@@ -386,8 +388,12 @@ pub fn render(
         }
         ui.add_space(4.0);
 
+        if !draft.pl_draft_initialized {
+            draft.sync_power_limits_from(&cfg.tuning);
+        }
+
         ui.add_enabled_ui(st.board_known, |ui| {
-            let mut pl1_enabled = cfg.tuning.pl1_watts.is_some();
+            let mut pl1_enabled = draft.pl1_draft.is_some();
             ui.horizontal_wrapped(|ui| {
                 if feature_toggle_button(
                     ui,
@@ -399,25 +405,25 @@ pub fn render(
                 .changed()
                 {
                     if pl1_enabled {
-                        cfg.tuning.pl1_watts = Some(55);
-                        on_save();
+                        draft.pl1_draft = Some(55);
                     } else {
-                        cfg.tuning.pl1_watts = None;
-                        on_save();
-                        on_cmd(WorkerCommand::RestoreDefaultPowerLimits {
-                            keep_pl1: None,
-                            keep_pl2: cfg.tuning.pl2_watts,
-                        });
+                        draft.pl1_draft = None;
+                        if cfg.tuning.pl1_watts.is_some() {
+                            on_cmd(WorkerCommand::RestoreDefaultPowerLimits {
+                                keep_pl1: None,
+                                keep_pl2: draft.pl2_draft,
+                            });
+                        }
                     }
                 }
-                if let Some(ref mut pl1) = cfg.tuning.pl1_watts {
+                if let Some(ref mut pl1) = draft.pl1_draft {
                     ui.add(Slider::new(pl1, 15..=175).suffix(" W"));
                 } else {
                     ui.weak(i18n.t("tuning.default_bios"));
                 }
             });
 
-            let mut pl2_enabled = cfg.tuning.pl2_watts.is_some();
+            let mut pl2_enabled = draft.pl2_draft.is_some();
             ui.horizontal_wrapped(|ui| {
                 if feature_toggle_button(
                     ui,
@@ -429,46 +435,45 @@ pub fn render(
                 .changed()
                 {
                     if pl2_enabled {
-                        cfg.tuning.pl2_watts = Some(115);
-                        on_save();
+                        draft.pl2_draft = Some(115);
                     } else {
-                        cfg.tuning.pl2_watts = None;
-                        on_save();
-                        on_cmd(WorkerCommand::RestoreDefaultPowerLimits {
-                            keep_pl1: cfg.tuning.pl1_watts,
-                            keep_pl2: None,
-                        });
+                        draft.pl2_draft = None;
+                        if cfg.tuning.pl2_watts.is_some() {
+                            on_cmd(WorkerCommand::RestoreDefaultPowerLimits {
+                                keep_pl1: draft.pl1_draft,
+                                keep_pl2: None,
+                            });
+                        }
                     }
                 }
-                if let Some(ref mut pl2) = cfg.tuning.pl2_watts {
+                if let Some(ref mut pl2) = draft.pl2_draft {
                     ui.add(Slider::new(pl2, 20..=200).suffix(" W"));
                 } else {
                     ui.weak(i18n.t("tuning.default_bios"));
                 }
             });
 
-            let has_any_pl = cfg.tuning.pl1_watts.is_some() || cfg.tuning.pl2_watts.is_some();
+            let has_any_pl = draft.pl1_draft.is_some() || draft.pl2_draft.is_some();
+            let has_applied_pl = cfg.tuning.pl1_watts.is_some() || cfg.tuning.pl2_watts.is_some();
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(has_any_pl, egui::Button::new(i18n.t("common.apply")))
                     .clicked()
                 {
-                    on_save();
                     on_cmd(WorkerCommand::SetPowerLimits {
-                        pl1: cfg.tuning.pl1_watts,
-                        pl2: cfg.tuning.pl2_watts,
+                        pl1: draft.pl1_draft,
+                        pl2: draft.pl2_draft,
                     });
                 }
                 if ui
                     .add_enabled(
-                        has_any_pl,
+                        has_any_pl || has_applied_pl,
                         egui::Button::new(i18n.t("tuning.reset_defaults")),
                     )
                     .clicked()
                 {
-                    cfg.tuning.pl1_watts = None;
-                    cfg.tuning.pl2_watts = None;
-                    on_save();
+                    draft.pl1_draft = None;
+                    draft.pl2_draft = None;
                     on_cmd(WorkerCommand::RestoreDefaultPowerLimits {
                         keep_pl1: None,
                         keep_pl2: None,
@@ -485,36 +490,24 @@ pub fn render(
         ui.horizontal_wrapped(|ui| {
             section_title(ui, i18n.t("fan.cpu_section_title"), t);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut next_link = cfg.thermal_fan.link_cpu_gpu_fans;
                 if feature_toggle_button(
                     ui,
                     &i18n.t("fan.link_cpu_gpu"),
-                    &mut cfg.thermal_fan.link_cpu_gpu_fans,
+                    &mut next_link,
                     &i18n.t("common.enabled"),
                     t,
                 )
                 .on_hover_text(i18n.t("fan.link_cpu_gpu_desc"))
                 .changed()
                 {
-                    if cfg.thermal_fan.link_cpu_gpu_fans {
-                        cfg.thermal_fan.gpu_fan_mode = cfg.thermal_fan.fan_mode;
-                        cfg.thermal_fan.gpu_manual_speed_pct = cfg.thermal_fan.manual_speed_pct;
-                    }
-                    on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                    if cfg.thermal_fan.link_cpu_gpu_fans {
-                        on_cmd(WorkerCommand::SetFanMode {
-                            mode: cfg.thermal_fan.fan_mode,
-                            gpu_mode: Some(cfg.thermal_fan.fan_mode),
-                            manual_speed_pct: Some(cfg.thermal_fan.manual_speed_pct),
-                            gpu_manual_speed_pct: Some(cfg.thermal_fan.manual_speed_pct),
-                        });
-                    }
+                    on_cmd(WorkerCommand::SetLinkCpuGpuFans(next_link));
                 }
             });
         });
         ui.add_space(4.0);
 
-        render_fan_mode_selector(ui, cfg, effective_fan, false, i18n, t, on_cmd, on_save);
+        render_fan_mode_selector(ui, cfg, effective_fan, false, i18n, t, on_cmd);
         ui.add_space(6.0);
 
         if cfg.thermal_fan.fan_mode == FanMode::Auto
@@ -535,10 +528,12 @@ pub fn render(
                 let resp =
                     ui.add(Slider::new(&mut cfg.thermal_fan.manual_speed_pct, 0..=100).suffix("%"));
                 if control_committed(ui, "perf_cpu_manual_fan", &resp) {
-                    if cfg.thermal_fan.link_cpu_gpu_fans {
-                        cfg.thermal_fan.gpu_manual_speed_pct = cfg.thermal_fan.manual_speed_pct;
-                    }
-                    on_save();
+                    let cpu_pct = cfg.thermal_fan.manual_speed_pct;
+                    let gpu_pct = if cfg.thermal_fan.link_cpu_gpu_fans {
+                        cpu_pct
+                    } else {
+                        cfg.thermal_fan.gpu_manual_speed_pct
+                    };
                     on_cmd(WorkerCommand::SetFanMode {
                         mode: FanMode::Manual,
                         gpu_mode: Some(if cfg.thermal_fan.link_cpu_gpu_fans {
@@ -546,12 +541,8 @@ pub fn render(
                         } else {
                             cfg.thermal_fan.gpu_fan_mode
                         }),
-                        manual_speed_pct: Some(cfg.thermal_fan.manual_speed_pct),
-                        gpu_manual_speed_pct: Some(if cfg.thermal_fan.link_cpu_gpu_fans {
-                            cfg.thermal_fan.manual_speed_pct
-                        } else {
-                            cfg.thermal_fan.gpu_manual_speed_pct
-                        }),
+                        manual_speed_pct: Some(cpu_pct),
+                        gpu_manual_speed_pct: Some(gpu_pct),
                     });
                 }
             });
@@ -602,6 +593,21 @@ pub fn render(
         ui.collapsing(i18n.t("fan.advanced_settings"), |ui| {
             if feature_toggle_button(
                 ui,
+                &i18n.t("fan.restore_on_startup"),
+                &mut cfg.thermal_fan.restore_fan_on_startup,
+                &i18n.t("common.enabled"),
+                t,
+            )
+            .changed()
+            {
+                on_save();
+                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+            }
+            ui.weak(RichText::new(i18n.t("fan.restore_on_startup_desc")).size(11.0));
+            ui.add_space(6.0);
+
+            if feature_toggle_button(
+                ui,
                 &i18n.t("fan.keep_alive"),
                 &mut cfg.thermal_fan.keep_alive_enabled,
                 &i18n.t("common.enabled"),
@@ -612,38 +618,173 @@ pub fn render(
                 on_save();
                 on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
             }
+            ui.add_enabled_ui(cfg.thermal_fan.keep_alive_enabled, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(i18n.t("fan.keep_alive_interval"));
+                    let ka_resp = ui.add(
+                        Slider::new(&mut cfg.thermal_fan.keep_alive_interval_secs, 15..=110)
+                            .suffix(" s"),
+                    );
+                    if control_committed(ui, "perf_keep_alive_interval", &ka_resp) {
+                        on_save();
+                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    }
+                });
+            });
             ui.weak(RichText::new(i18n.t("fan.keep_alive_desc")).size(11.0));
+            ui.add_space(8.0);
+            ui.separator();
             ui.add_space(6.0);
 
-            ui.horizontal_wrapped(|ui| {
-                ui.label(i18n.t("fan.guard_cpu_temp"));
-                let temp_resp = ui.add(
-                    Slider::new(
-                        &mut cfg.thermal_fan.guard_cpu_temp_c,
-                        MIN_GUARD_CPU_TEMP_C..=MAX_GUARD_CPU_TEMP_C,
-                    )
-                    .suffix("°C"),
+            ui.strong(i18n.t("fan.guard_section_title"));
+            ui.add_space(4.0);
+            if feature_toggle_button(
+                ui,
+                &i18n.t("fan.guard_enabled"),
+                &mut cfg.thermal_fan.guard_enabled,
+                &i18n.t("common.enabled"),
+                t,
+            )
+            .changed()
+            {
+                on_save();
+                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+            }
+            if !cfg.thermal_fan.guard_enabled {
+                ui.colored_label(
+                    warn_c,
+                    RichText::new(i18n.t("fan.guard_disabled_warning")).size(11.5),
                 );
-                if control_committed(ui, "perf_guard_cpu_temp", &temp_resp) {
+            }
+            ui.add_space(4.0);
+
+            ui.add_enabled_ui(cfg.thermal_fan.guard_enabled, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(i18n.t("fan.guard_cpu_temp"));
+                    let temp_resp = ui.add(
+                        Slider::new(
+                            &mut cfg.thermal_fan.guard_cpu_temp_c,
+                            MIN_GUARD_CPU_TEMP_C..=MAX_GUARD_CPU_TEMP_C,
+                        )
+                        .suffix("°C"),
+                    );
+                    if control_committed(ui, "perf_guard_cpu_temp", &temp_resp) {
+                        on_save();
+                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(i18n.t("fan.guard_gpu_temp"));
+                    let gpu_resp = ui.add(
+                        Slider::new(
+                            &mut cfg.thermal_fan.guard_gpu_temp_c,
+                            MIN_GUARD_GPU_TEMP_C..=MAX_GUARD_GPU_TEMP_C,
+                        )
+                        .suffix("°C"),
+                    );
+                    if control_committed(ui, "perf_guard_gpu_temp", &gpu_resp) {
+                        on_save();
+                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(i18n.t("fan.guard_chassis_temp"));
+                    let chassis_resp = ui.add(
+                        Slider::new(
+                            &mut cfg.thermal_fan.guard_chassis_temp_c,
+                            MIN_GUARD_CHASSIS_TEMP_C..=MAX_GUARD_CHASSIS_TEMP_C,
+                        )
+                        .suffix("°C"),
+                    );
+                    if control_committed(ui, "perf_guard_chassis_temp", &chassis_resp) {
+                        on_save();
+                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(i18n.t("fan.guard_sustain_secs"));
+                    let dur_resp = ui.add(
+                        Slider::new(
+                            &mut cfg.thermal_fan.guard_sustain_secs,
+                            MIN_GUARD_SUSTAIN_SECS..=MAX_GUARD_SUSTAIN_SECS,
+                        )
+                        .suffix(" s"),
+                    );
+                    if control_committed(ui, "perf_guard_sustain", &dur_resp) {
+                        on_save();
+                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(i18n.t("fan.guard_release_hysteresis"));
+                    let hyst_resp = ui.add(
+                        Slider::new(
+                            &mut cfg.thermal_fan.guard_release_hysteresis_c,
+                            MIN_GUARD_RELEASE_HYSTERESIS_C..=MAX_GUARD_RELEASE_HYSTERESIS_C,
+                        )
+                        .suffix("°C"),
+                    );
+                    if control_committed(ui, "perf_guard_release_hyst", &hyst_resp) {
+                        on_save();
+                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    }
+                });
+
+                let preview_cfg = ThermalGuardConfig {
+                    enabled: cfg.thermal_fan.guard_enabled,
+                    cpu_threshold_c: cfg.thermal_fan.guard_cpu_temp_c,
+                    gpu_threshold_c: cfg.thermal_fan.guard_gpu_temp_c,
+                    chassis_threshold_c: cfg.thermal_fan.guard_chassis_temp_c,
+                    sustain_secs: cfg.thermal_fan.guard_sustain_secs,
+                    release_hysteresis_c: cfg.thermal_fan.guard_release_hysteresis_c,
+                    monitor_low_rpm: cfg.thermal_fan.guard_monitor_low_rpm,
+                };
+                let (rel_cpu, rel_gpu, rel_chassis) = preview_cfg.release_thresholds_c();
+                ui.weak(
+                    RichText::new(i18n.t_fmt(
+                        "fan.guard_release_preview",
+                        &[
+                            ("cpu", &format!("{rel_cpu:.0}")),
+                            ("gpu", &format!("{rel_gpu:.0}")),
+                            ("chassis", &format!("{rel_chassis:.0}")),
+                        ],
+                    ))
+                    .size(11.0),
+                );
+                ui.add_space(4.0);
+
+                if feature_toggle_button(
+                    ui,
+                    &i18n.t("fan.guard_monitor_low_rpm"),
+                    &mut cfg.thermal_fan.guard_monitor_low_rpm,
+                    &i18n.t("common.enabled"),
+                    t,
+                )
+                .changed()
+                {
                     on_save();
                     on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
                 }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label(i18n.t("fan.guard_sustain_secs"));
-                let dur_resp = ui.add(
-                    Slider::new(
-                        &mut cfg.thermal_fan.guard_sustain_secs,
-                        MIN_GUARD_SUSTAIN_SECS..=MAX_GUARD_SUSTAIN_SECS,
-                    )
-                    .suffix(" s"),
-                );
-                if control_committed(ui, "perf_guard_sustain", &dur_resp) {
+                ui.weak(RichText::new(i18n.t("fan.guard_monitor_low_rpm_desc")).size(11.0));
+                ui.add_space(4.0);
+
+                if feature_toggle_button(
+                    ui,
+                    &i18n.t("fan.guard_allow_auto_override"),
+                    &mut cfg.thermal_fan.guard_allow_auto_override,
+                    &i18n.t("common.enabled"),
+                    t,
+                )
+                .changed()
+                {
                     on_save();
                     on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
                 }
+                ui.weak(RichText::new(i18n.t("fan.guard_allow_auto_override_desc")).size(11.0));
+                ui.add_space(4.0);
+
+                ui.weak(RichText::new(i18n.t("fan.guard_desc")).size(11.0));
             });
-            ui.weak(RichText::new(i18n.t("fan.guard_desc")).size(11.0));
         });
     });
 }

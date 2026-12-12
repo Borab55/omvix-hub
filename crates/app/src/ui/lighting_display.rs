@@ -34,18 +34,19 @@ pub fn render(
         ui.set_width(card_w);
         ui.set_max_width(card_w);
         ui.horizontal_wrapped(|ui| {
+            let mut next_enabled = cfg.lighting.enabled;
             if section_toggle_button(
                 ui,
                 &i18n.t("lighting.keyboard"),
-                &mut cfg.lighting.enabled,
+                &mut next_enabled,
                 &i18n.t("common.enabled"),
                 t,
             )
             .changed()
             {
-                on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                on_cmd(WorkerCommand::ApplyLighting);
+                let mut next_light = cfg.lighting.clone();
+                next_light.enabled = next_enabled;
+                on_cmd(WorkerCommand::ApplyLightingConfig(next_light));
             }
             let kbd_label = match st.keyboard_type {
                 KeyboardType::None => i18n.t("lighting.type_none"),
@@ -66,9 +67,7 @@ pub fn render(
                 cfg.lighting.active_profile_id = None;
             }
             if control_committed(ui, "lighting_brightness", &resp) {
-                on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                on_cmd(WorkerCommand::ApplyLighting);
+                on_cmd(WorkerCommand::ApplyLightingConfig(cfg.lighting.clone()));
             }
         });
 
@@ -114,10 +113,9 @@ pub fn render(
                 }
             });
             if zone_committed {
-                cfg.lighting.enabled = true;
-                on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                on_cmd(WorkerCommand::ApplyLighting);
+                let mut next_light = cfg.lighting.clone();
+                next_light.enabled = true;
+                on_cmd(WorkerCommand::ApplyLightingConfig(next_light));
             }
 
             ui.add_space(4.0);
@@ -136,10 +134,9 @@ pub fn render(
                     )
                     .clicked()
                     {
-                        apply_lighting_profile(cfg, &preset);
-                        on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                        on_cmd(WorkerCommand::ApplyLighting);
+                        let mut next_light = cfg.lighting.clone();
+                        apply_lighting_profile_to(&mut next_light, &preset);
+                        on_cmd(WorkerCommand::ApplyLightingConfig(next_light));
                     }
                 }
                 if !cfg.lighting.custom_profiles.is_empty() {
@@ -164,10 +161,9 @@ pub fn render(
                         }
                     }
                     if let Some(p) = apply_prof {
-                        apply_lighting_profile(cfg, &p);
-                        on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                        on_cmd(WorkerCommand::ApplyLighting);
+                        let mut next_light = cfg.lighting.clone();
+                        apply_lighting_profile_to(&mut next_light, &p);
+                        on_cmd(WorkerCommand::ApplyLightingConfig(next_light));
                     }
                     if let Some(idx) = delete_idx {
                         let removed = cfg.lighting.custom_profiles.remove(idx);
@@ -214,7 +210,6 @@ pub fn render(
                     } else {
                         cfg.lighting.zones
                     };
-                    cfg.lighting.zones = saved_zones;
                     let prof = LightingProfile {
                         id: candidate,
                         name: final_name,
@@ -222,12 +217,13 @@ pub fn render(
                         zones: saved_zones,
                         builtin: false,
                     };
-                    apply_lighting_profile(cfg, &prof);
-                    cfg.lighting.custom_profiles.push(prof);
+                    cfg.lighting.custom_profiles.push(prof.clone());
                     draft.profile_name.clear();
                     on_save();
                     on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                    on_cmd(WorkerCommand::ApplyLighting);
+                    let mut next_light = cfg.lighting.clone();
+                    apply_lighting_profile_to(&mut next_light, &prof);
+                    on_cmd(WorkerCommand::ApplyLightingConfig(next_light));
                 }
             });
         }
@@ -268,11 +264,19 @@ pub fn render(
     });
 }
 
+pub fn apply_lighting_profile_to(
+    light: &mut omvix_core::config::LightingConfig,
+    profile: &LightingProfile,
+) {
+    light.zones = profile.zones;
+    light.brightness_pct = profile.brightness_pct;
+    light.enabled = true;
+    light.active_profile_id = Some(profile.id.clone());
+}
+
+#[allow(dead_code)]
 pub fn apply_lighting_profile(cfg: &mut AppConfig, profile: &LightingProfile) {
-    cfg.lighting.zones = profile.zones;
-    cfg.lighting.brightness_pct = profile.brightness_pct;
-    cfg.lighting.enabled = true;
-    cfg.lighting.active_profile_id = Some(profile.id.clone());
+    apply_lighting_profile_to(&mut cfg.lighting, profile);
 }
 
 pub fn is_lighting_profile_active(cfg: &AppConfig, profile: &LightingProfile) -> bool {

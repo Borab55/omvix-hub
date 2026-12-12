@@ -1,6 +1,6 @@
 use omvix_core::config::is_valid_custom_command_syntax;
 use omvix_core::{OmvixError, Result};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -10,7 +10,6 @@ use windows::Win32::Security::{
     DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ADJUST_DEFAULT,
     TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
 };
-use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, IServiceProvider,
     CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
@@ -51,7 +50,8 @@ impl Drop for HandleGuard {
     }
 }
 
-/// Validates that `target` is a safe `.exe` or `.lnk` file on disk without shell chaining characters.
+/// Validates that `target` is a safe `.exe` or `.lnk` file on disk without shell chaining characters,
+/// relative/CWD search ambiguity, UNC paths, traversal segments, or reparse points.
 pub fn validate_launch_target(raw: &str) -> Result<PathBuf> {
     let trimmed = raw.trim().trim_matches('"').trim();
     if !is_valid_custom_command_syntax(trimmed) {
@@ -61,30 +61,57 @@ pub fn validate_launch_target(raw: &str) -> Result<PathBuf> {
         ));
     }
 
-    let direct = Path::new(trimmed);
-    if direct.is_file() {
-        return Ok(direct.to_path_buf());
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err(OmvixError::Config(
+            "Custom command cannot target UNC network paths".to_string(),
+        ));
+    }
+
+    let path = Path::new(trimmed);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(OmvixError::Config(
+            "Custom command path cannot contain parent directory traversal (`..`)".to_string(),
+        ));
     }
 
     if !trimmed.contains('\\') && !trimmed.contains('/') {
-        let name_wide = HSTRING::from(trimmed);
-        let mut buf = vec![0u16; 1024];
-        let len = unsafe {
-            SearchPathW(
-                PCWSTR::null(),
-                PCWSTR(name_wide.as_ptr()),
-                PCWSTR::null(),
-                Some(&mut buf),
-                None,
-            )
-        } as usize;
-        if len > 0 && len < buf.len() {
-            let resolved = String::from_utf16_lossy(&buf[..len]);
-            let resolved_path = PathBuf::from(&resolved);
-            if is_valid_custom_command_syntax(&resolved) && resolved_path.is_file() {
-                return Ok(resolved_path);
+        if !trimmed.to_ascii_lowercase().ends_with(".exe") {
+            return Err(OmvixError::Config(
+                "Bare custom command filenames must be a .exe inside Windows or System32"
+                    .to_string(),
+            ));
+        }
+        for base_dir in [
+            crate::paths::system_directory(),
+            crate::paths::windows_directory(),
+        ] {
+            let candidate = base_dir.join(trimmed);
+            if !crate::security_fs::is_reparse_point(&candidate) && candidate.is_file() {
+                return Ok(candidate);
             }
         }
+        return Err(OmvixError::Config(format!(
+            "Custom command target not found in System32 or Windows directory: {trimmed}"
+        )));
+    }
+
+    if !path.is_absolute() {
+        return Err(OmvixError::Config(
+            "Custom command must be an absolute path or a Windows system executable name"
+                .to_string(),
+        ));
+    }
+    if crate::security_fs::is_reparse_point(path)
+        || path
+            .parent()
+            .is_some_and(crate::security_fs::is_reparse_point)
+    {
+        return Err(OmvixError::PermissionDenied(
+            "Refusing to launch custom command through a symlink or reparse point".to_string(),
+        ));
+    }
+    if path.is_file() {
+        return Ok(path.to_path_buf());
     }
 
     Err(OmvixError::Config(format!(
@@ -364,13 +391,16 @@ mod tests {
         assert!(validate_launch_target(&lnk_path.to_string_lossy()).is_ok());
         assert!(validate_launch_target(&format!("\"{}\"", exe_path.display())).is_ok());
 
-        // Reject shell scripts, chaining operators, and missing files
+        // Reject shell scripts, chaining operators, relative/UNC/traversal paths, and missing files
         assert!(validate_launch_target(&bat_path.to_string_lossy()).is_err());
         assert!(validate_launch_target("cmd /C calc.exe").is_err());
         assert!(validate_launch_target(&format!("{} && calc.exe", exe_path.display())).is_err());
         assert!(validate_launch_target(&dir.join("missing.exe").to_string_lossy()).is_err());
+        assert!(validate_launch_target(r".\helper.exe").is_err());
+        assert!(validate_launch_target(r"\\server\share\helper.exe").is_err());
+        assert!(validate_launch_target(&format!(r"{}\..\helper.exe", dir.display())).is_err());
 
-        // Standard Windows system exe via SearchPathW resolves cleanly
+        // Standard Windows system exe in Windows/System32 resolves cleanly without CWD SearchPathW
         assert!(validate_launch_target("notepad.exe").is_ok());
 
         let _ = fs::remove_dir_all(&dir);

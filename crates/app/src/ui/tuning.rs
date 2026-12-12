@@ -125,30 +125,18 @@ pub fn render(
         ui.horizontal_wrapped(|ui| {
             section_title(ui, i18n.t("fan.gpu_section_title"), t);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut next_link = cfg.thermal_fan.link_cpu_gpu_fans;
                 if feature_toggle_button(
                     ui,
                     &i18n.t("fan.link_cpu_gpu"),
-                    &mut cfg.thermal_fan.link_cpu_gpu_fans,
+                    &mut next_link,
                     &i18n.t("common.enabled"),
                     t,
                 )
                 .on_hover_text(i18n.t("fan.link_cpu_gpu_desc"))
                 .changed()
                 {
-                    if cfg.thermal_fan.link_cpu_gpu_fans {
-                        cfg.thermal_fan.gpu_fan_mode = cfg.thermal_fan.fan_mode;
-                        cfg.thermal_fan.gpu_manual_speed_pct = cfg.thermal_fan.manual_speed_pct;
-                    }
-                    on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
-                    if cfg.thermal_fan.link_cpu_gpu_fans {
-                        on_cmd(WorkerCommand::SetFanMode {
-                            mode: cfg.thermal_fan.fan_mode,
-                            gpu_mode: Some(cfg.thermal_fan.fan_mode),
-                            manual_speed_pct: Some(cfg.thermal_fan.manual_speed_pct),
-                            gpu_manual_speed_pct: Some(cfg.thermal_fan.manual_speed_pct),
-                        });
-                    }
+                    on_cmd(WorkerCommand::SetLinkCpuGpuFans(next_link));
                 }
             });
         });
@@ -157,7 +145,7 @@ pub fn render(
         if cfg.thermal_fan.link_cpu_gpu_fans {
             ui.weak(i18n.t("fan.gpu_linked_notice"));
         } else {
-            render_fan_mode_selector(ui, cfg, effective_gpu_fan, true, i18n, t, on_cmd, on_save);
+            render_fan_mode_selector(ui, cfg, effective_gpu_fan, true, i18n, t, on_cmd);
             ui.add_space(6.0);
 
             if cfg.thermal_fan.gpu_fan_mode == FanMode::Auto
@@ -174,7 +162,6 @@ pub fn render(
                         Slider::new(&mut cfg.thermal_fan.gpu_manual_speed_pct, 0..=100).suffix("%"),
                     );
                     if control_committed(ui, "perf_gpu_manual_fan", &resp) {
-                        on_save();
                         on_cmd(WorkerCommand::SetFanMode {
                             mode: cfg.thermal_fan.fan_mode,
                             gpu_mode: Some(FanMode::Manual),
@@ -264,10 +251,8 @@ pub fn render(
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if pill_button(ui, &i18n.t("gpu.confirm_apply"), true, t).clicked() {
-                    cfg.tuning.preferred_gpu_mode = Some(pending);
                     draft.pending_gpu_mode = None;
                     draft.gpu_reboot_dismissed = false;
-                    on_save();
                     on_cmd(WorkerCommand::SetGpuMode(pending));
                 }
                 if ui.button(i18n.t("common.cancel")).clicked() {

@@ -1,5 +1,5 @@
 use omvix_core::app_profiles::{
-    AppProfileEngine, AppProfileRule, AppProfileTransition, ProfileBaseline,
+    AppProfileEngine, AppProfileRule, AppProfileTransition, ManualProfileOverrides, ProfileBaseline,
 };
 use omvix_core::auto_profile::{AutoProfileAction, AutoProfileEngine};
 use omvix_core::battery_care::BatteryCareEngine;
@@ -16,15 +16,19 @@ use omvix_core::thermal::{
     is_system_cool_for_zero_rpm, CurveChannel, CurveSmoother, GuardMaxAction,
     GuardMaxRetryController, SensorLossDecision, SensorLossGuard, ThermalGuardConfig,
     ThermalGuardDecision, ThermalSafetyGuard, ZeroRpmCoolLatch, DEFAULT_MAX_FAN_LEVEL,
-    DEFAULT_SENSOR_LOSS_TIMEOUT_SECS,
+    DEFAULT_SENSOR_LOSS_TIMEOUT_SECS, MAX_GUARD_CHASSIS_TEMP_C, MAX_GUARD_CPU_TEMP_C,
+    MAX_GUARD_GPU_TEMP_C, MAX_GUARD_RELEASE_HYSTERESIS_C, MAX_GUARD_SUSTAIN_SECS,
+    MIN_GUARD_CHASSIS_TEMP_C, MIN_GUARD_CPU_TEMP_C, MIN_GUARD_GPU_TEMP_C,
+    MIN_GUARD_RELEASE_HYSTERESIS_C, MIN_GUARD_SUSTAIN_SECS,
 };
 use omvix_core::{
     AppConfig, BatteryChargeMode, BatteryLimitBackend, BatteryServiceInfo, BatteryStatus,
     ChangeDomain, ChangeHistory, ConflictServiceInfo, CpuBoostMode, CpuTuningBackend,
     DiagnosticReport, DiagnosticsBackend, DisplayBackend, DisplayModeInfo, FanCurve, FanMode,
-    GpuMode, GpuSwitchBackend, HardwareChangeEntry, InstalledCopyStatus, KeyboardBackend,
-    KeyboardType, PerformanceMode, Result, RevertPayload, RgbColor, SecurityStatus,
-    TelemetryBackend, TelemetrySnapshot, ThermalFanBackend, UpdateUiStatus, WindowsPowerOverlay,
+    FpsSnapshot, FpsSource, GpuMode, GpuSwitchBackend, HardwareChangeEntry, InstalledCopyStatus,
+    KeyboardBackend, KeyboardType, PerformanceMode, Result, RevertPayload, RgbColor,
+    SecurityStatus, SparklineRing, TelemetryBackend, TelemetrySnapshot, ThermalFanBackend,
+    UpdateUiStatus, WindowsPowerOverlay,
 };
 use std::collections::VecDeque;
 use std::fs;
@@ -37,7 +41,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use omvix_windows::{
+    etw_fps::EtwFpsMonitor,
     notifications::{send_windows_toast, show_mode_osd, ToastSeverity},
+    overlay_hud::{OverlayFrameData, OverlayHudController, OverlayThemeColors},
     system_info,
     wmi_bios::HpWmiBios,
     WindowsBatteryBackend, WindowsCpuTuningBackend, WindowsDiagnosticsBackend,
@@ -101,6 +107,7 @@ impl MetricStats {
 #[derive(Debug, Clone)]
 pub struct SharedState {
     pub telemetry: TelemetrySnapshot,
+    pub fps: FpsSnapshot,
     pub cpu_usage_history: VecDeque<(f64, f32)>,
     pub gpu_load_history: VecDeque<(f64, f32)>,
     pub ram_usage_history: VecDeque<(f64, f32)>,
@@ -141,12 +148,14 @@ pub struct SharedState {
     pub effective_gpu_fan_mode: FanMode,
     pub active_app_profile: Option<String>,
     pub active_app_profile_id: Option<String>,
+    pub active_app_profile_overridden: bool,
     pub active_win_power_mode: Option<WindowsPowerOverlay>,
     pub auto_applied_revision: u64,
     pub running_exes_snapshot: Vec<String>,
     pub change_history: Vec<HardwareChangeEntry>,
     pub synced_config_rev: u64,
     pub synced_config: Option<AppConfig>,
+    pub autostart_sync: Option<(bool, u64)>,
     pub last_support_bundle_path: Option<PathBuf>,
     pub support_bundle_busy: bool,
     pub telemetry_csv_rows: Arc<Mutex<VecDeque<TelemetryCsvRow>>>,
@@ -161,6 +170,7 @@ impl Default for SharedState {
     fn default() -> Self {
         Self {
             telemetry: TelemetrySnapshot::default(),
+            fps: FpsSnapshot::default(),
             cpu_usage_history: VecDeque::with_capacity(MAX_HISTORY_SAMPLES),
             gpu_load_history: VecDeque::with_capacity(MAX_HISTORY_SAMPLES),
             ram_usage_history: VecDeque::with_capacity(MAX_HISTORY_SAMPLES),
@@ -207,12 +217,14 @@ impl Default for SharedState {
             effective_gpu_fan_mode: FanMode::default(),
             active_app_profile: None,
             active_app_profile_id: None,
+            active_app_profile_overridden: false,
             active_win_power_mode: None,
             auto_applied_revision: 0,
             running_exes_snapshot: Vec::new(),
             change_history: Vec::new(),
             synced_config_rev: 0,
             synced_config: None,
+            autostart_sync: None,
             last_support_bundle_path: None,
             support_bundle_busy: false,
             telemetry_csv_rows: Arc::new(Mutex::new(VecDeque::with_capacity(
@@ -268,12 +280,16 @@ pub enum WorkerCommand {
         manual_speed_pct: Option<u8>,
         gpu_manual_speed_pct: Option<u8>,
     },
+    SetLinkCpuGpuFans(bool),
     UpdateConfig(AppConfig),
     SetTelemetryIntervalMs(u64),
     SetTelemetryPaused(bool),
     ResetTelemetryStats,
     ApplyBatteryNow,
+    ApplyBatteryConfig(BatteryConfig),
+    #[allow(dead_code)]
     ApplyLighting,
+    ApplyLightingConfig(LightingConfig),
     SetRefreshRate(u32),
     SetGpuMode(GpuMode),
     SetCpuBoost(CpuBoostMode),
@@ -322,6 +338,7 @@ pub enum WorkerCommand {
     ApplyStagedUpdate,
     OpenReleasePage(String),
     PollExternalHardwareState,
+    ToggleOverlay,
     Shutdown,
 }
 
@@ -824,6 +841,112 @@ struct WorkerEngine {
     bat_limit_toast_sent: bool,
     last_kbd_write_at: Option<Instant>,
     keyboard_dimmed_by_auto_profile: bool,
+    live_overlay_enabled: bool,
+    etw_fps: Option<EtwFpsMonitor>,
+    overlay_hud: OverlayHudController,
+    overlay_series: OverlaySeriesBuffers,
+    last_overlay_repaint_key: Option<(FpsSource, Option<i32>)>,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Default)]
+struct OverlaySeriesBuffers {
+    fps: SparklineRing,
+    frametime: SparklineRing,
+    cpu_temp: SparklineRing,
+    cpu_usage: SparklineRing,
+    gpu_temp: SparklineRing,
+    gpu_usage: SparklineRing,
+    ram: SparklineRing,
+}
+
+#[cfg(windows)]
+impl OverlaySeriesBuffers {
+    fn clear(&mut self) {
+        self.fps.clear();
+        self.frametime.clear();
+        self.cpu_temp.clear();
+        self.cpu_usage.clear();
+        self.gpu_temp.clear();
+        self.gpu_usage.clear();
+        self.ram.clear();
+    }
+
+    fn push_sample(
+        &mut self,
+        now_secs: f64,
+        window_secs: f64,
+        snap: &TelemetrySnapshot,
+        fps: &FpsSnapshot,
+    ) {
+        if let Some(v) = fps.fps {
+            self.fps.push(now_secs, v, window_secs);
+        } else {
+            self.fps.prune(now_secs, window_secs);
+        }
+        if let Some(v) = fps.frametime_ms {
+            self.frametime.push(now_secs, v, window_secs);
+        } else {
+            self.frametime.prune(now_secs, window_secs);
+        }
+        if let Some(v) = snap.cpu_temp_c {
+            self.cpu_temp.push(now_secs, v, window_secs);
+        } else {
+            self.cpu_temp.prune(now_secs, window_secs);
+        }
+        if let Some(v) = snap.cpu_usage_pct {
+            self.cpu_usage.push(now_secs, v, window_secs);
+        } else {
+            self.cpu_usage.prune(now_secs, window_secs);
+        }
+        if !snap.gpu_sleeping {
+            if let Some(v) = snap.gpu_temp_c {
+                self.gpu_temp.push(now_secs, v, window_secs);
+            } else {
+                self.gpu_temp.prune(now_secs, window_secs);
+            }
+            if let Some(v) = snap.gpu_usage_pct {
+                self.gpu_usage.push(now_secs, v, window_secs);
+            } else {
+                self.gpu_usage.prune(now_secs, window_secs);
+            }
+        } else {
+            self.gpu_temp.prune(now_secs, window_secs);
+            self.gpu_usage.prune(now_secs, window_secs);
+        }
+        if let (Some(used), Some(total)) = (snap.ram_used_gb, snap.ram_total_gb) {
+            if total > 0.0 {
+                self.ram.push(
+                    now_secs,
+                    (used / total * 100.0).clamp(0.0, 100.0),
+                    window_secs,
+                );
+            } else {
+                self.ram.prune(now_secs, window_secs);
+            }
+        } else {
+            self.ram.prune(now_secs, window_secs);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn format_overlay_perf_mode(mode: PerformanceMode) -> &'static str {
+    match mode {
+        PerformanceMode::Quiet => "Quiet",
+        PerformanceMode::Balanced => "Balanced",
+        PerformanceMode::Performance => "Perf",
+    }
+}
+
+#[cfg(windows)]
+fn format_overlay_fan_mode(mode: FanMode) -> &'static str {
+    match mode {
+        FanMode::Auto => "Auto",
+        FanMode::Manual => "Manual",
+        FanMode::CustomCurve => "Curve",
+        FanMode::Max => "Max",
+    }
 }
 
 #[cfg(windows)]
@@ -860,8 +983,10 @@ fn run_worker_loop(
         battery_history_path,
     );
     engine.run_startup_discovery(&self_tx, &ctx, &window_visible, &started);
+    engine.enable_live_overlay();
 
     let mut last_telemetry = Instant::now();
+    let mut last_overlay = Instant::now();
     let mut last_battery = Instant::now();
     let mut last_guard_eval = Instant::now();
     let mut last_curve_eval = Instant::now();
@@ -874,12 +999,15 @@ fn run_worker_loop(
     loop {
         let interval_ms = engine.cfg.general.telemetry_interval_ms.clamp(100, 10_000);
         let visible = window_visible.load(Ordering::Relaxed);
-        let effective_interval_ms = if visible {
+        let hud_active = engine.cfg.overlay.enabled;
+        let effective_interval_ms = if visible || hud_active {
             interval_ms
         } else {
             interval_ms.max(1000)
         };
-        let sleep_ms = if visible {
+        let sleep_ms = if hud_active {
+            80
+        } else if visible {
             (effective_interval_ms / 4).clamp(20, 100)
         } else {
             (effective_interval_ms / 2).clamp(250, 500)
@@ -921,7 +1049,8 @@ fn run_worker_loop(
         // Periodic telemetry poll (throttled to >= 1.0s & Optimus-safe when hidden in tray)
         let interval_ms = engine.cfg.general.telemetry_interval_ms.clamp(100, 10_000);
         let visible = window_visible.load(Ordering::Relaxed);
-        let effective_interval_ms = if visible {
+        let hud_active = engine.cfg.overlay.enabled;
+        let effective_interval_ms = if visible || hud_active {
             interval_ms
         } else {
             interval_ms.max(1000)
@@ -955,6 +1084,13 @@ fn run_worker_loop(
             if new_auto_rev != prev_auto_rev {
                 request_repaint_always(&ctx);
             } else {
+                request_repaint_if_visible(&ctx, &window_visible);
+            }
+        }
+
+        if hud_active && last_overlay.elapsed() >= Duration::from_millis(250) {
+            last_overlay = Instant::now();
+            if engine.poll_overlay_step(started.elapsed().as_secs_f64()) {
                 request_repaint_if_visible(&ctx, &window_visible);
             }
         }
@@ -1117,19 +1253,48 @@ fn record_snapshot(st: &mut SharedState, snap: &TelemetrySnapshot, t: f64) {
 }
 
 #[cfg(windows)]
-fn effective_fan_mode(cfg: &AppConfig, active_rule: Option<&AppProfileRule>) -> FanMode {
-    active_rule
-        .and_then(|r| r.fan_mode)
-        .unwrap_or(cfg.thermal_fan.fan_mode)
+fn effective_performance_mode(
+    cfg: &AppConfig,
+    active_rule: Option<&AppProfileRule>,
+    overrides: ManualProfileOverrides,
+) -> PerformanceMode {
+    if overrides.performance_mode {
+        cfg.thermal_fan.performance_mode
+    } else {
+        active_rule
+            .map(|r| r.performance_mode)
+            .unwrap_or(cfg.thermal_fan.performance_mode)
+    }
 }
 
 #[cfg(windows)]
-fn effective_gpu_fan_mode(cfg: &AppConfig, active_rule: Option<&AppProfileRule>) -> FanMode {
-    if let Some(m) = active_rule.and_then(|r| r.fan_mode) {
-        return m;
+fn effective_fan_mode(
+    cfg: &AppConfig,
+    active_rule: Option<&AppProfileRule>,
+    overrides: ManualProfileOverrides,
+) -> FanMode {
+    if overrides.fan_mode {
+        cfg.thermal_fan.fan_mode
+    } else {
+        active_rule
+            .and_then(|r| r.fan_mode)
+            .unwrap_or(cfg.thermal_fan.fan_mode)
+    }
+}
+
+#[cfg(windows)]
+fn effective_gpu_fan_mode(
+    cfg: &AppConfig,
+    active_rule: Option<&AppProfileRule>,
+    overrides: ManualProfileOverrides,
+) -> FanMode {
+    if !overrides.gpu_fan_mode {
+        if let Some(m) = active_rule.and_then(|r| r.fan_mode) {
+            return m;
+        }
     }
     if cfg.thermal_fan.link_cpu_gpu_fans {
-        cfg.thermal_fan.fan_mode
+        effective_fan_mode(cfg, active_rule, overrides)
     } else {
         cfg.thermal_fan.gpu_fan_mode
     }
@@ -1211,6 +1376,11 @@ impl WorkerEngine {
             bat_limit_toast_sent: false,
             last_kbd_write_at: None,
             keyboard_dimmed_by_auto_profile: false,
+            live_overlay_enabled: false,
+            etw_fps: None,
+            overlay_hud: OverlayHudController::new(),
+            overlay_series: OverlaySeriesBuffers::default(),
+            last_overlay_repaint_key: None,
         }
     }
 
@@ -1369,11 +1539,10 @@ impl WorkerEngine {
             .ok()
             .and_then(|s| s.telemetry.ac_connected)
             == Some(false);
-        let Ok(snap) = self
-            .backends
-            .telemetry
-            .read_telemetry_with_options(visible, visible || !on_battery)
-        else {
+        let Ok(snap) = self.backends.telemetry.read_telemetry_with_options(
+            visible || self.cfg.overlay.enabled,
+            visible || !on_battery,
+        ) else {
             return (false, false);
         };
 
@@ -1391,8 +1560,10 @@ impl WorkerEngine {
         self.update_thermal_filters(&snap, now_secs);
 
         // R1: Evaluate temperature sensor-loss safety timeout (default 6s)
-        let eff_cpu_mode = effective_fan_mode(&self.cfg, self.app_profile_engine.active_rule());
-        let eff_gpu_mode = effective_gpu_fan_mode(&self.cfg, self.app_profile_engine.active_rule());
+        let app_rule = self.app_profile_engine.active_rule();
+        let app_overrides = self.app_profile_engine.manual_overrides();
+        let eff_cpu_mode = effective_fan_mode(&self.cfg, app_rule, app_overrides);
+        let eff_gpu_mode = effective_gpu_fan_mode(&self.cfg, app_rule, app_overrides);
         let eff_guard_mode = combined_fan_guard_mode(eff_cpu_mode, eff_gpu_mode);
         let has_any_temp =
             snap.cpu_temp_c.is_some() || snap.gpu_temp_c.is_some() || snap.chassis_temp_c.is_some();
@@ -1504,14 +1675,21 @@ impl WorkerEngine {
 
         // Evaluate thermal safety guard & R3 Max-retry at >= 1s intervals
         let mut ran_guard = false;
-        let eff_cpu_mode = effective_fan_mode(&self.cfg, self.app_profile_engine.active_rule());
-        let eff_gpu_mode = effective_gpu_fan_mode(&self.cfg, self.app_profile_engine.active_rule());
+        let app_rule = self.app_profile_engine.active_rule();
+        let app_overrides = self.app_profile_engine.manual_overrides();
+        let eff_cpu_mode = effective_fan_mode(&self.cfg, app_rule, app_overrides);
+        let eff_gpu_mode = effective_gpu_fan_mode(&self.cfg, app_rule, app_overrides);
         let eff_guard_mode = combined_fan_guard_mode(eff_cpu_mode, eff_gpu_mode);
         if self.safe_mode.is_none() && !self.sensor_loss_guard.is_active() && guard_due {
             ran_guard = true;
             let guard_cfg = ThermalGuardConfig {
+                enabled: self.cfg.thermal_fan.guard_enabled,
                 cpu_threshold_c: self.cfg.thermal_fan.guard_cpu_temp_c,
+                gpu_threshold_c: self.cfg.thermal_fan.guard_gpu_temp_c,
+                chassis_threshold_c: self.cfg.thermal_fan.guard_chassis_temp_c,
                 sustain_secs: self.cfg.thermal_fan.guard_sustain_secs,
+                release_hysteresis_c: self.cfg.thermal_fan.guard_release_hysteresis_c,
+                monitor_low_rpm: self.cfg.thermal_fan.guard_monitor_low_rpm,
             };
             match self.thermal_guard.evaluate(
                 guard_cfg,
@@ -1524,7 +1702,16 @@ impl WorkerEngine {
                 now_secs,
             ) {
                 ThermalGuardDecision::EngageEmergencyMax(reason) => {
-                    tracing::warn!(%reason, "Thermal safety guard engaging emergency Max Fan");
+                    tracing::warn!(
+                        %reason,
+                        cpu_temp = ?snap.cpu_temp_c,
+                        gpu_temp = ?snap.gpu_temp_c,
+                        chassis_temp = ?snap.chassis_temp_c,
+                        cpu_power_w = ?snap.cpu_power_w,
+                        fan_rpms = ?snap.fan_rpms,
+                        ?eff_guard_mode,
+                        "Thermal safety guard engaging emergency Max Fan"
+                    );
                     self.retry_ctrl.begin_engage(&snap.fan_rpms, now_secs);
                     if self.bios_writes_allowed {
                         record_hw_write_attempt(
@@ -1578,7 +1765,14 @@ impl WorkerEngine {
                     }
                 }
                 ThermalGuardDecision::ReleaseEmergency => {
-                    tracing::info!("Thermal safety guard releasing emergency Max Fan");
+                    tracing::info!(
+                        cpu_temp = ?snap.cpu_temp_c,
+                        gpu_temp = ?snap.gpu_temp_c,
+                        chassis_temp = ?snap.chassis_temp_c,
+                        fan_rpms = ?snap.fan_rpms,
+                        guard_enabled = self.cfg.thermal_fan.guard_enabled,
+                        "Thermal safety guard releasing emergency Max Fan"
+                    );
                     self.retry_ctrl.reset();
                     if self.bios_writes_allowed {
                         record_hw_write_attempt(
@@ -1587,12 +1781,11 @@ impl WorkerEngine {
                             &mut self.hw_applied_recorded,
                         );
                         let is_cool = self.current_allow_zero_rpm(&snap);
-                        let rel_cpu_mode =
-                            effective_fan_mode(&self.cfg, self.app_profile_engine.active_rule());
-                        let rel_gpu_mode = effective_gpu_fan_mode(
-                            &self.cfg,
-                            self.app_profile_engine.active_rule(),
-                        );
+                        let rel_rule = self.app_profile_engine.active_rule();
+                        let rel_overrides = self.app_profile_engine.manual_overrides();
+                        let rel_cpu_mode = effective_fan_mode(&self.cfg, rel_rule, rel_overrides);
+                        let rel_gpu_mode =
+                            effective_gpu_fan_mode(&self.cfg, rel_rule, rel_overrides);
                         let active_cpu_curve = self
                             .active_curve_override
                             .clone()
@@ -1709,8 +1902,10 @@ impl WorkerEngine {
 
         // Evaluate custom / mixed fan curves (every 2s) when emergency & sensor-loss guards are inactive
         let mut ran_curve = false;
-        let eff_cpu_mode = effective_fan_mode(&self.cfg, self.app_profile_engine.active_rule());
-        let eff_gpu_mode = effective_gpu_fan_mode(&self.cfg, self.app_profile_engine.active_rule());
+        let app_rule = self.app_profile_engine.active_rule();
+        let app_overrides = self.app_profile_engine.manual_overrides();
+        let eff_cpu_mode = effective_fan_mode(&self.cfg, app_rule, app_overrides);
+        let eff_gpu_mode = effective_gpu_fan_mode(&self.cfg, app_rule, app_overrides);
         let has_dynamic_fan_channel = !(eff_cpu_mode == FanMode::Auto
             && eff_gpu_mode == FanMode::Auto)
             && !(eff_cpu_mode == FanMode::Max && eff_gpu_mode == FanMode::Max)
@@ -2072,8 +2267,12 @@ impl WorkerEngine {
                     request_repaint_always(ctx);
                 }
             }
+            WorkerCommand::ToggleOverlay => {
+                self.toggle_overlay();
+            }
             WorkerCommand::Shutdown => {
                 tracing::info!("Background worker shutting down");
+                self.stop_overlay();
                 self.apply_off_state_safety("clean shutdown");
                 if let Ok(mut cg) = self.crash_guard.lock() {
                     cg.mark_clean_exit(current_unix_secs());
@@ -2091,6 +2290,7 @@ impl WorkerEngine {
             }
             WorkerCommand::SystemSuspending(ack) => {
                 tracing::info!("System suspending -> applying Fan Auto & Battery off-state safety");
+                self.stop_overlay();
                 self.sync_keyboard_backlight_from_hw(false);
                 self.apply_off_state_safety("system suspend");
                 let _ = ack.send(());
@@ -2099,6 +2299,7 @@ impl WorkerEngine {
                 tracing::info!(
                     "System shutting down -> applying Fan Auto & Battery off-state safety"
                 );
+                self.stop_overlay();
                 self.apply_off_state_safety("system shutdown");
                 if let Ok(mut cg) = self.crash_guard.lock() {
                     cg.mark_clean_exit(current_unix_secs());
@@ -2115,15 +2316,21 @@ impl WorkerEngine {
                 self.retry_ctrl.reset();
                 self.reset_thermal_curve_state();
                 self.last_applied_bat_mode = None;
-                let eff_perf = self
-                    .app_profile_engine
-                    .active_rule()
-                    .map(|r| r.performance_mode)
-                    .unwrap_or(self.cfg.thermal_fan.performance_mode);
-                let eff_cpu_fan =
-                    effective_fan_mode(&self.cfg, self.app_profile_engine.active_rule());
-                let eff_gpu_fan =
-                    effective_gpu_fan_mode(&self.cfg, self.app_profile_engine.active_rule());
+                let eff_perf = effective_performance_mode(
+                    &self.cfg,
+                    self.app_profile_engine.active_rule(),
+                    self.app_profile_engine.manual_overrides(),
+                );
+                let eff_cpu_fan = effective_fan_mode(
+                    &self.cfg,
+                    self.app_profile_engine.active_rule(),
+                    self.app_profile_engine.manual_overrides(),
+                );
+                let eff_gpu_fan = effective_gpu_fan_mode(
+                    &self.cfg,
+                    self.app_profile_engine.active_rule(),
+                    self.app_profile_engine.manual_overrides(),
+                );
                 if self.bios_writes_allowed && self.safe_mode.is_none() {
                     record_hw_write_attempt(
                         &self.crash_guard,
@@ -2204,11 +2411,36 @@ impl WorkerEngine {
                     st.sensor_loss_active = false;
                 }
                 self.poll_external_hw_state_step(false);
+                self.sync_overlay_runtime();
                 tracing::info!("Re-applied thermal, fan, and lighting state after system resume");
             }
             WorkerCommand::UpdateConfig(mut new_cfg) => {
                 let _ = new_cfg.thermal_fan.custom_curve.normalize();
                 let _ = new_cfg.thermal_fan.gpu_custom_curve.normalize();
+                new_cfg.thermal_fan.keep_alive_interval_secs =
+                    new_cfg.thermal_fan.keep_alive_interval_secs.clamp(15, 110);
+                new_cfg.thermal_fan.guard_cpu_temp_c = new_cfg
+                    .thermal_fan
+                    .guard_cpu_temp_c
+                    .clamp(MIN_GUARD_CPU_TEMP_C, MAX_GUARD_CPU_TEMP_C);
+                new_cfg.thermal_fan.guard_gpu_temp_c = new_cfg
+                    .thermal_fan
+                    .guard_gpu_temp_c
+                    .clamp(MIN_GUARD_GPU_TEMP_C, MAX_GUARD_GPU_TEMP_C);
+                new_cfg.thermal_fan.guard_chassis_temp_c = new_cfg
+                    .thermal_fan
+                    .guard_chassis_temp_c
+                    .clamp(MIN_GUARD_CHASSIS_TEMP_C, MAX_GUARD_CHASSIS_TEMP_C);
+                new_cfg.thermal_fan.guard_sustain_secs = new_cfg
+                    .thermal_fan
+                    .guard_sustain_secs
+                    .clamp(MIN_GUARD_SUSTAIN_SECS, MAX_GUARD_SUSTAIN_SECS);
+                new_cfg.thermal_fan.guard_release_hysteresis_c =
+                    new_cfg.thermal_fan.guard_release_hysteresis_c.clamp(
+                        MIN_GUARD_RELEASE_HYSTERESIS_C,
+                        MAX_GUARD_RELEASE_HYSTERESIS_C,
+                    );
+                new_cfg.overlay.sanitize();
                 let cpu_curve_changed = self.cfg.thermal_fan.custom_curve.points
                     != new_cfg.thermal_fan.custom_curve.points;
                 let gpu_curve_changed = self.cfg.thermal_fan.gpu_custom_curve.points
@@ -2234,6 +2466,7 @@ impl WorkerEngine {
                         != new_cfg.battery.travel_charge_until_utc;
                 let was_allowed = self.bios_writes_allowed;
                 self.cfg = new_cfg;
+                self.sync_overlay_runtime();
                 self.bios_writes_allowed = is_bios_write_allowed(
                     &self.board_id,
                     self.cfg.general.experimental_board_id.as_deref(),
@@ -2253,18 +2486,47 @@ impl WorkerEngine {
                         tracing::debug!("Failed syncing battery service config: {err}");
                     }
                 }
-                let eff_cpu_fan =
-                    effective_fan_mode(&self.cfg, self.app_profile_engine.active_rule());
-                let eff_gpu_fan =
-                    effective_gpu_fan_mode(&self.cfg, self.app_profile_engine.active_rule());
+                let eff_cpu_fan = effective_fan_mode(
+                    &self.cfg,
+                    self.app_profile_engine.active_rule(),
+                    self.app_profile_engine.manual_overrides(),
+                );
+                let eff_gpu_fan = effective_gpu_fan_mode(
+                    &self.cfg,
+                    self.app_profile_engine.active_rule(),
+                    self.app_profile_engine.manual_overrides(),
+                );
+                if curve_changed && self.app_profile_engine.active_rule().is_some() {
+                    self.app_profile_engine.mark_manual_curve();
+                }
                 if let Ok(mut st) = self.state.lock() {
                     st.effective_gpu_fan_mode = eff_gpu_fan;
+                    st.active_app_profile_overridden =
+                        self.app_profile_engine.is_manually_overridden();
                 }
-                let should_apply_fan = curve_changed
-                    && (eff_cpu_fan == FanMode::CustomCurve
-                        || eff_gpu_fan == FanMode::CustomCurve
-                        || (link_changed
-                            && (eff_cpu_fan != FanMode::Auto || eff_gpu_fan != FanMode::Auto)));
+                let guard_disabled_while_active =
+                    !self.cfg.thermal_fan.guard_enabled && self.thermal_guard.is_active();
+                if guard_disabled_while_active {
+                    self.thermal_guard.reset();
+                    self.retry_ctrl.reset();
+                    if let Ok(mut st) = self.state.lock() {
+                        st.thermal_guard_active = false;
+                        st.set_toast(
+                            "Thermal Guard disabled: restored configured fan control",
+                            false,
+                        );
+                    }
+                    tracing::info!(
+                        "Thermal safety guard disabled by user; releasing active emergency Max Fan"
+                    );
+                }
+                let should_apply_fan = guard_disabled_while_active
+                    || (curve_changed
+                        && (eff_cpu_fan == FanMode::CustomCurve
+                            || eff_gpu_fan == FanMode::CustomCurve
+                            || (link_changed
+                                && (eff_cpu_fan != FanMode::Auto
+                                    || eff_gpu_fan != FanMode::Auto))));
                 if self.safe_mode.is_none()
                     && self.bios_writes_allowed
                     && should_apply_fan
@@ -2343,20 +2605,30 @@ impl WorkerEngine {
                     &self.state,
                     "SetPerformanceMode",
                 ) {
+                    self.publish_synced_config();
                     return false;
                 }
-                let prev_mode = self.cfg.thermal_fan.performance_mode;
+                let prev_mode = effective_performance_mode(
+                    &self.cfg,
+                    self.app_profile_engine.active_rule(),
+                    self.app_profile_engine.manual_overrides(),
+                );
                 record_hw_write_attempt(
                     &self.crash_guard,
                     &self.crash_guard_path,
                     &mut self.hw_applied_recorded,
                 );
-                self.cfg.thermal_fan.performance_mode = mode;
                 let res = self.backends.thermal.set_performance_mode(mode);
                 if res.is_ok() {
+                    self.cfg.thermal_fan.performance_mode = mode;
                     self.sync_win_power_mode_if_enabled(mode);
+                    if self.app_profile_engine.active_rule().is_some() {
+                        self.app_profile_engine.mark_manual_performance_mode();
+                    }
                     if let Ok(mut st) = self.state.lock() {
                         st.effective_performance_mode = mode;
+                        st.active_app_profile_overridden =
+                            self.app_profile_engine.is_manually_overridden();
                     }
                     record_history_entry(
                         &mut self.change_history,
@@ -2367,6 +2639,7 @@ impl WorkerEngine {
                         RevertPayload::PerformanceMode(prev_mode),
                     );
                 }
+                self.publish_synced_config();
                 record_result(&self.state, res, format!("Performance mode -> {mode:?}"));
             }
             WorkerCommand::SetFanMode {
@@ -2382,6 +2655,7 @@ impl WorkerEngine {
                     &self.state,
                     "SetFanMode",
                 ) {
+                    self.publish_synced_config();
                     return false;
                 }
                 let prev_mode = self.cfg.thermal_fan.fan_mode;
@@ -2405,6 +2679,7 @@ impl WorkerEngine {
                 if self.sensor_loss_guard.is_active()
                     && (mode != FanMode::Auto || resolved_gpu_mode != FanMode::Auto)
                 {
+                    self.publish_synced_config();
                     if let Ok(mut st) = self.state.lock() {
                         st.set_toast(
                             "Thermal sensors lost: Auto fallback active until sensors recover",
@@ -2413,16 +2688,35 @@ impl WorkerEngine {
                     }
                     return false;
                 }
+                let switching_to_auto = mode == FanMode::Auto && resolved_gpu_mode == FanMode::Auto;
                 if self.thermal_guard.is_active()
                     && (mode != FanMode::Max || resolved_gpu_mode != FanMode::Max)
                 {
-                    if let Ok(mut st) = self.state.lock() {
-                        st.set_toast(
-                            "Thermal Guard active: Max Fan remains engaged until temperatures drop",
-                            true,
+                    if switching_to_auto && self.cfg.thermal_fan.guard_allow_auto_override {
+                        tracing::info!(
+                            "User switched to BIOS Auto while Thermal Guard was active; releasing emergency guard override"
                         );
+                        self.thermal_guard.reset();
+                        self.retry_ctrl.reset();
+                        if let Ok(mut st) = self.state.lock() {
+                            st.thermal_guard_active = false;
+                        }
+                    } else {
+                        tracing::warn!(
+                            requested_cpu_mode = ?mode,
+                            requested_gpu_mode = ?resolved_gpu_mode,
+                            allow_auto_override = self.cfg.thermal_fan.guard_allow_auto_override,
+                            "Blocked SetFanMode while Thermal Guard is active"
+                        );
+                        self.publish_synced_config();
+                        if let Ok(mut st) = self.state.lock() {
+                            st.set_toast(
+                                "Thermal Guard active: Max Fan remains engaged until temperatures drop",
+                                true,
+                            );
+                        }
+                        return false;
                     }
-                    return false;
                 }
                 let next_cpu_pct = manual_speed_pct
                     .map(|p| p.clamp(0, 100))
@@ -2482,9 +2776,17 @@ impl WorkerEngine {
                         gpu_target_pct,
                         is_cool,
                     );
+                    if self.app_profile_engine.active_rule().is_some() {
+                        self.app_profile_engine.mark_manual_fan_mode();
+                        if gpu_mode.is_some() || gpu_manual_speed_pct.is_some() || link_fans {
+                            self.app_profile_engine.mark_manual_gpu_fan_mode();
+                        }
+                    }
                     if let Ok(mut st) = self.state.lock() {
                         st.effective_fan_mode = mode;
                         st.effective_gpu_fan_mode = resolved_gpu_mode;
+                        st.active_app_profile_overridden =
+                            self.app_profile_engine.is_manually_overridden();
                     }
                     let new_sum = format_fan_summary(
                         mode,
@@ -2512,157 +2814,144 @@ impl WorkerEngine {
                             link_cpu_gpu_fans: prev_link,
                         },
                     );
+                    self.publish_synced_config();
                     record_result(&self.state, res, format!("Fan -> {new_sum}"));
                 } else {
+                    self.publish_synced_config();
                     record_result(&self.state, res, format!("Fan mode -> {mode:?}"));
                 }
             }
-            WorkerCommand::ApplyBatteryNow => {
+            WorkerCommand::SetLinkCpuGpuFans(link) => {
                 if !check_hw_write_allowed(
                     self.safe_mode,
                     self.bios_writes_allowed,
                     true,
                     &self.state,
-                    "Battery 0x2B",
+                    "SetLinkCpuGpuFans",
                 ) {
+                    self.publish_synced_config();
                     return false;
                 }
-                let _ = self
-                    .backends
-                    .os
-                    .sync_battery_service_config(&self.cfg.battery);
-                if let Ok(bat) = self.backends.battery.get_battery_status() {
-                    let prev_bat = self.last_committed_battery.clone();
-                    let prev_travel = (
-                        self.cfg.battery.one_time_full_charge,
-                        self.cfg.battery.travel_charge_until_utc,
-                    );
-                    let target = self.battery_engine.evaluate(
-                        &mut self.cfg.battery,
-                        bat.charge_percent,
-                        bat.ac_connected,
-                    );
-                    if (
-                        self.cfg.battery.one_time_full_charge,
-                        self.cfg.battery.travel_charge_until_utc,
-                    ) != prev_travel
-                    {
-                        let _ = self
-                            .backends
-                            .os
-                            .sync_battery_service_config(&self.cfg.battery);
-                        if let Ok(mut st) = self.state.lock() {
-                            st.synced_config_rev = st.synced_config_rev.wrapping_add(1);
-                            st.synced_config = Some(self.cfg.clone());
-                        }
+                let eff_cpu = effective_fan_mode(
+                    &self.cfg,
+                    self.app_profile_engine.active_rule(),
+                    self.app_profile_engine.manual_overrides(),
+                );
+                let resolved_gpu = if link {
+                    eff_cpu
+                } else {
+                    self.cfg.thermal_fan.gpu_fan_mode
+                };
+                if self.sensor_loss_guard.is_active()
+                    && (eff_cpu != FanMode::Auto || resolved_gpu != FanMode::Auto)
+                {
+                    self.publish_synced_config();
+                    if let Ok(mut st) = self.state.lock() {
+                        st.set_toast(
+                            "Thermal sensors lost: Auto fallback active until sensors recover",
+                            true,
+                        );
                     }
-                    if should_skip_battery_apply(
-                        bat.current_mode,
-                        self.last_applied_bat_mode,
-                        target,
-                    ) {
-                        record_history_entry(
-                            &mut self.change_history,
-                            &self.state,
-                            ChangeDomain::BatteryLimit,
-                            format_battery_summary(&prev_bat),
-                            format_battery_summary(&self.cfg.battery),
-                            RevertPayload::BatteryLimit {
-                                enabled: prev_bat.enabled,
-                                mode: prev_bat.mode,
-                                stop_threshold_pct: prev_bat.stop_threshold_pct,
-                                start_threshold_pct: prev_bat.start_threshold_pct,
-                                hold_when_shutdown: prev_bat.hold_when_shutdown,
-                                one_time_full_charge: prev_bat.one_time_full_charge,
-                                travel_charge_until_utc: prev_bat.travel_charge_until_utc,
-                                active_profile_id: prev_bat.active_profile_id,
-                            },
+                    return false;
+                }
+                if self.thermal_guard.is_active()
+                    && (eff_cpu != FanMode::Max || resolved_gpu != FanMode::Max)
+                {
+                    self.publish_synced_config();
+                    if let Ok(mut st) = self.state.lock() {
+                        st.set_toast(
+                            "Thermal Guard active: Max Fan remains engaged until temperatures drop",
+                            true,
                         );
-                        self.last_committed_battery = self.cfg.battery.clone();
-                        if let Ok(mut st) = self.state.lock() {
-                            st.battery_status = Some(bat);
-                            st.set_toast(format!("Battery charge mode -> {target:?}"), false);
-                        }
-                    } else {
-                        record_hw_write_attempt(
-                            &self.crash_guard,
-                            &self.crash_guard_path,
-                            &mut self.hw_applied_recorded,
+                    }
+                    return false;
+                }
+                let res = if eff_cpu != FanMode::Auto || resolved_gpu != FanMode::Auto {
+                    let snap = self
+                        .state
+                        .lock()
+                        .map(|st| st.telemetry.clone())
+                        .unwrap_or_default();
+                    let is_cool = self.current_allow_zero_rpm(&snap);
+                    let active_cpu_curve = self
+                        .active_curve_override
+                        .clone()
+                        .unwrap_or_else(|| self.cfg.thermal_fan.custom_curve.clone());
+                    let gpu_curve = self.cfg.thermal_fan.gpu_custom_curve.clone();
+                    let mut next_cpu_smoother = self.cpu_curve_smoother.clone();
+                    let mut next_gpu_smoother = self.gpu_curve_smoother.clone();
+                    next_cpu_smoother.clear_deadband_anchor();
+                    next_gpu_smoother.clear_deadband_anchor();
+                    let (hw_mode, cpu_target_pct, gpu_target_pct) =
+                        resolve_independent_dual_fan_targets(
+                            eff_cpu,
+                            resolved_gpu,
+                            &snap,
+                            &active_cpu_curve,
+                            &gpu_curve,
+                            Some(self.cfg.thermal_fan.manual_speed_pct),
+                            Some(self.cfg.thermal_fan.gpu_manual_speed_pct),
+                            link,
+                            &mut next_cpu_smoother,
+                            &mut next_gpu_smoother,
+                            false,
+                            false,
                         );
-                        let res = self.backends.battery.set_charge_mode(target);
-                        if res.is_ok() {
-                            self.last_applied_bat_mode = Some(target);
-                            record_history_entry(
-                                &mut self.change_history,
-                                &self.state,
-                                ChangeDomain::BatteryLimit,
-                                format_battery_summary(&prev_bat),
-                                format_battery_summary(&self.cfg.battery),
-                                RevertPayload::BatteryLimit {
-                                    enabled: prev_bat.enabled,
-                                    mode: prev_bat.mode,
-                                    stop_threshold_pct: prev_bat.stop_threshold_pct,
-                                    start_threshold_pct: prev_bat.start_threshold_pct,
-                                    hold_when_shutdown: prev_bat.hold_when_shutdown,
-                                    one_time_full_charge: prev_bat.one_time_full_charge,
-                                    travel_charge_until_utc: prev_bat.travel_charge_until_utc,
-                                    active_profile_id: prev_bat.active_profile_id,
-                                },
-                            );
-                            self.last_committed_battery = self.cfg.battery.clone();
-                        }
-                        if let Ok(refreshed) = self.backends.battery.get_battery_status() {
-                            if let Ok(mut st) = self.state.lock() {
-                                st.battery_status = Some(refreshed);
-                            }
-                        }
-                        record_result(
-                            &self.state,
-                            res,
-                            format!("Battery charge mode -> {target:?}"),
+                    record_hw_write_attempt(
+                        &self.crash_guard,
+                        &self.crash_guard_path,
+                        &mut self.hw_applied_recorded,
+                    );
+                    let r = self.backends.thermal.set_dual_fan_mode_with_cool_hint(
+                        hw_mode,
+                        cpu_target_pct,
+                        gpu_target_pct,
+                        is_cool,
+                    );
+                    if r.is_ok() {
+                        self.cpu_curve_smoother = next_cpu_smoother;
+                        self.gpu_curve_smoother = next_gpu_smoother;
+                        self.commit_fan_write_baseline(
+                            hw_mode,
+                            cpu_target_pct,
+                            gpu_target_pct,
+                            is_cool,
                         );
+                    }
+                    r
+                } else {
+                    Ok(())
+                };
+                if res.is_ok() {
+                    self.cfg.thermal_fan.link_cpu_gpu_fans = link;
+                    if let Ok(mut st) = self.state.lock() {
+                        st.effective_gpu_fan_mode = resolved_gpu;
                     }
                 }
+                self.publish_synced_config();
+                record_result(
+                    &self.state,
+                    res,
+                    if link {
+                        "CPU and GPU fan profiles linked".to_string()
+                    } else {
+                        "CPU and GPU fan profiles unlinked".to_string()
+                    },
+                );
+            }
+            WorkerCommand::ApplyBatteryNow => {
+                let candidate = self.cfg.battery.clone();
+                self.apply_battery_candidate(candidate);
+            }
+            WorkerCommand::ApplyBatteryConfig(candidate) => {
+                self.apply_battery_candidate(candidate);
             }
             WorkerCommand::ApplyLighting => {
-                if !check_hw_write_allowed(
-                    self.safe_mode,
-                    self.bios_writes_allowed,
-                    true,
-                    &self.state,
-                    "Keyboard Lighting",
-                ) {
-                    return false;
-                }
-                let prev_light = self.last_committed_lighting.clone();
-                record_hw_write_attempt(
-                    &self.crash_guard,
-                    &self.crash_guard_path,
-                    &mut self.hw_applied_recorded,
-                );
-                let res = self.backends.kbd.set_backlight(
-                    self.cfg.lighting.enabled,
-                    self.cfg.lighting.brightness_pct,
-                    &self.cfg.lighting.zones,
-                );
-                if res.is_ok() {
-                    self.last_kbd_write_at = Some(Instant::now());
-                    self.keyboard_dimmed_by_auto_profile = false;
-                    record_history_entry(
-                        &mut self.change_history,
-                        &self.state,
-                        ChangeDomain::KeyboardLighting,
-                        format_lighting_summary(&prev_light),
-                        format_lighting_summary(&self.cfg.lighting),
-                        RevertPayload::KeyboardLighting {
-                            enabled: prev_light.enabled,
-                            brightness_pct: prev_light.brightness_pct,
-                            zones: prev_light.zones,
-                        },
-                    );
-                    self.last_committed_lighting = self.cfg.lighting.clone();
-                }
-                record_result(&self.state, res, "Keyboard lighting updated".to_string());
+                let candidate = self.cfg.lighting.clone();
+                self.apply_lighting_candidate(candidate);
+            }
+            WorkerCommand::ApplyLightingConfig(candidate) => {
+                self.apply_lighting_candidate(candidate);
             }
             WorkerCommand::SetRefreshRate(hz) => {
                 if !check_hw_write_allowed(
@@ -2686,6 +2975,9 @@ impl WorkerEngine {
                 );
                 let res = self.backends.display.set_refresh_rate(hz);
                 if res.is_ok() {
+                    if self.app_profile_engine.active_rule().is_some() {
+                        self.app_profile_engine.mark_manual_refresh_hz();
+                    }
                     if let Some(old_hz) = prev_hz {
                         record_history_entry(
                             &mut self.change_history,
@@ -2699,7 +2991,12 @@ impl WorkerEngine {
                     if let Ok(disp) = self.backends.display.get_display_mode() {
                         if let Ok(mut st) = self.state.lock() {
                             st.display_mode = Some(disp);
+                            st.active_app_profile_overridden =
+                                self.app_profile_engine.is_manually_overridden();
                         }
+                    } else if let Ok(mut st) = self.state.lock() {
+                        st.active_app_profile_overridden =
+                            self.app_profile_engine.is_manually_overridden();
                     }
                 }
                 record_result(&self.state, res, format!("Refresh rate -> {hz} Hz"));
@@ -2712,6 +3009,7 @@ impl WorkerEngine {
                     &self.state,
                     "GPU MUX Switch",
                 ) {
+                    self.publish_synced_config();
                     return false;
                 }
                 record_hw_write_attempt(
@@ -2721,11 +3019,13 @@ impl WorkerEngine {
                 );
                 let res = self.backends.gpu.set_gpu_mode(mode);
                 if res.is_ok() {
+                    self.cfg.tuning.preferred_gpu_mode = Some(mode);
                     if let Ok(mut st) = self.state.lock() {
                         st.gpu_mode = Some(mode);
                         st.gpu_mux_reboot_pending = true;
                     }
                 }
+                self.publish_synced_config();
                 record_result(
                     &self.state,
                     res,
@@ -2740,6 +3040,7 @@ impl WorkerEngine {
                     &self.state,
                     "SetCpuBoost",
                 ) {
+                    self.publish_synced_config();
                     return false;
                 }
                 let prev_boost = self
@@ -2770,6 +3071,7 @@ impl WorkerEngine {
                         );
                     }
                 }
+                self.publish_synced_config();
                 record_result(&self.state, res, format!("CPU Boost -> {mode:?}"));
             }
             WorkerCommand::SetPowerLimits { pl1, pl2 } => {
@@ -2780,6 +3082,7 @@ impl WorkerEngine {
                     &self.state,
                     "Power Limits",
                 ) {
+                    self.publish_synced_config();
                     return false;
                 }
                 let prev_limits = self.last_committed_power_limits;
@@ -2807,6 +3110,7 @@ impl WorkerEngine {
                         );
                     }
                 }
+                self.publish_synced_config();
                 record_result(
                     &self.state,
                     res,
@@ -2821,6 +3125,7 @@ impl WorkerEngine {
                     &self.state,
                     "Power Limits",
                 ) {
+                    self.publish_synced_config();
                     return false;
                 }
                 let prev_limits = self.last_committed_power_limits;
@@ -2851,6 +3156,7 @@ impl WorkerEngine {
                         );
                     }
                 }
+                self.publish_synced_config();
                 let ok_msg = if keep_pl1.is_none() && keep_pl2.is_none() {
                     "Power limits restored to BIOS/EC defaults".to_string()
                 } else {
@@ -2981,13 +3287,21 @@ impl WorkerEngine {
                 }
             }
             WorkerCommand::SetAutostart(enabled) => {
-                self.cfg.general.start_with_windows = enabled;
                 let res = std::env::current_exe()
                     .map_err(Into::into)
                     .and_then(|exe| omvix_windows::autostart::set_autostart(enabled, &exe));
+                if res.is_ok() {
+                    self.cfg.general.start_with_windows = enabled;
+                }
+                let committed = self.cfg.general.start_with_windows;
                 let copy_status = omvix_windows::autostart::query_installed_copy_status();
                 if let Ok(mut st) = self.state.lock() {
                     st.installed_copy_status = copy_status;
+                    let next_rev = st
+                        .autostart_sync
+                        .map(|(_, r)| r.wrapping_add(1))
+                        .unwrap_or(1);
+                    st.autostart_sync = Some((committed, next_rev));
                 }
                 record_result(
                     &self.state,
@@ -3042,6 +3356,7 @@ impl WorkerEngine {
                 }
                 let prev_lang = self.cfg.general.language.clone();
                 self.cfg = AppConfig::default();
+                self.stop_overlay();
                 self.cfg.general.language = prev_lang;
                 self.cfg.general.first_run_completed = true;
                 self.app_profile_engine.reset();
@@ -3122,6 +3437,7 @@ impl WorkerEngine {
                     st.installed_copy_status = refreshed_copy;
                     st.active_app_profile = None;
                     st.active_app_profile_id = None;
+                    st.active_app_profile_overridden = false;
                     st.effective_performance_mode = PerformanceMode::Balanced;
                     st.effective_fan_mode = FanMode::Auto;
                     st.effective_gpu_fan_mode = FanMode::Auto;
@@ -3595,8 +3911,16 @@ impl WorkerEngine {
         let mut fan_ms = 0u128;
         let mut battery_ms = 0u128;
         let bios_allowed = self.bios_writes_allowed && self.safe_mode.is_none();
-        let eff_cpu_fan = effective_fan_mode(&self.cfg, self.app_profile_engine.active_rule());
-        let eff_gpu_fan = effective_gpu_fan_mode(&self.cfg, self.app_profile_engine.active_rule());
+        let eff_cpu_fan = effective_fan_mode(
+            &self.cfg,
+            self.app_profile_engine.active_rule(),
+            self.app_profile_engine.manual_overrides(),
+        );
+        let eff_gpu_fan = effective_gpu_fan_mode(
+            &self.cfg,
+            self.app_profile_engine.active_rule(),
+            self.app_profile_engine.manual_overrides(),
+        );
 
         if bios_allowed
             && (eff_cpu_fan != FanMode::Auto
@@ -3795,7 +4119,11 @@ impl WorkerEngine {
 
         let link_fans =
             self.cfg.thermal_fan.link_cpu_gpu_fans || self.active_curve_override.is_some();
-        let eff_cpu_mode = effective_fan_mode(&self.cfg, self.app_profile_engine.active_rule());
+        let eff_cpu_mode = effective_fan_mode(
+            &self.cfg,
+            self.app_profile_engine.active_rule(),
+            self.app_profile_engine.manual_overrides(),
+        );
         let raw_cpu = cpu_curve_temp_c(snap, link_fans && eff_cpu_mode == FanMode::CustomCurve);
         let raw_gpu = gpu_curve_temp_c(snap);
 
@@ -3860,6 +4188,316 @@ impl WorkerEngine {
         }
     }
 
+    fn publish_synced_config(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.synced_config = Some(self.cfg.clone());
+            st.synced_config_rev = st.synced_config_rev.wrapping_add(1);
+        }
+    }
+
+    fn enable_live_overlay(&mut self) {
+        self.live_overlay_enabled = true;
+        self.sync_overlay_runtime();
+    }
+
+    fn stop_overlay(&mut self) {
+        self.etw_fps = None;
+        self.overlay_hud.stop();
+        self.overlay_series.clear();
+        self.last_overlay_repaint_key = None;
+        if let Ok(mut st) = self.state.lock() {
+            st.fps = FpsSnapshot::default();
+        }
+    }
+
+    fn toggle_overlay(&mut self) {
+        self.cfg.overlay.enabled = !self.cfg.overlay.enabled;
+        self.cfg.overlay.sanitize();
+        self.sync_overlay_runtime();
+        self.publish_synced_config();
+        let enabled = self.cfg.overlay.enabled;
+        if let Ok(mut st) = self.state.lock() {
+            st.set_toast(
+                if enabled {
+                    "On-screen overlay enabled"
+                } else {
+                    "On-screen overlay hidden"
+                },
+                false,
+            );
+        }
+    }
+
+    fn build_overlay_frame_data(
+        &self,
+        snap: &TelemetrySnapshot,
+        fps: &FpsSnapshot,
+        eff_perf: PerformanceMode,
+        eff_fan: FanMode,
+    ) -> OverlayFrameData {
+        OverlayFrameData {
+            config: self.cfg.overlay.clone(),
+            theme: OverlayThemeColors::from(&self.cfg.general.custom_theme),
+            fps: fps.fps,
+            frametime_ms: fps.frametime_ms,
+            one_pct_low_fps: fps.one_pct_low_fps,
+            fps_source: fps.source,
+            cpu_temp_c: snap.cpu_temp_c,
+            cpu_usage_pct: snap.cpu_usage_pct,
+            cpu_power_w: snap.cpu_power_w,
+            gpu_temp_c: snap.gpu_temp_c,
+            gpu_usage_pct: snap.gpu_usage_pct,
+            gpu_power_w: snap.gpu_power_w,
+            gpu_sleeping: snap.gpu_sleeping,
+            ram_used_gb: snap.ram_used_gb,
+            ram_total_gb: snap.ram_total_gb,
+            fan_rpms: snap.fan_rpms.clone(),
+            perf_mode_label: format_overlay_perf_mode(eff_perf).to_string(),
+            fan_mode_label: format_overlay_fan_mode(eff_fan).to_string(),
+            fps_series: self.overlay_series.fps.values(),
+            frametime_series: self.overlay_series.frametime.values(),
+            cpu_temp_series: self.overlay_series.cpu_temp.values(),
+            cpu_usage_series: self.overlay_series.cpu_usage.values(),
+            gpu_temp_series: self.overlay_series.gpu_temp.values(),
+            gpu_usage_series: self.overlay_series.gpu_usage.values(),
+            ram_series: self.overlay_series.ram.values(),
+        }
+    }
+
+    fn sync_overlay_runtime(&mut self) {
+        if !self.live_overlay_enabled || !self.cfg.overlay.enabled {
+            self.stop_overlay();
+            return;
+        }
+
+        if self.cfg.overlay.needs_fps_capture() {
+            if self.etw_fps.is_none() {
+                self.etw_fps = Some(EtwFpsMonitor::start());
+            }
+        } else {
+            self.etw_fps = None;
+        }
+
+        let fps_snap = self
+            .etw_fps
+            .as_ref()
+            .map(EtwFpsMonitor::snapshot)
+            .unwrap_or_default();
+        let (snap, eff_perf, eff_fan) = match self.state.lock() {
+            Ok(mut st) => {
+                st.fps = fps_snap.clone();
+                (
+                    st.telemetry.clone(),
+                    st.effective_performance_mode,
+                    st.effective_fan_mode,
+                )
+            }
+            Err(_) => (
+                TelemetrySnapshot::default(),
+                self.cfg.thermal_fan.performance_mode,
+                self.cfg.thermal_fan.fan_mode,
+            ),
+        };
+        let frame = self.build_overlay_frame_data(&snap, &fps_snap, eff_perf, eff_fan);
+        self.overlay_hud.set_enabled_and_update(frame);
+    }
+
+    fn poll_overlay_step(&mut self, now_secs: f64) -> bool {
+        if !self.live_overlay_enabled || !self.cfg.overlay.enabled {
+            return false;
+        }
+
+        if self.cfg.overlay.needs_fps_capture() {
+            if self.etw_fps.is_none() {
+                self.etw_fps = Some(EtwFpsMonitor::start());
+            }
+        } else {
+            self.etw_fps = None;
+        }
+
+        let fps_snap = self
+            .etw_fps
+            .as_ref()
+            .map(EtwFpsMonitor::snapshot)
+            .unwrap_or_default();
+        let (snap, eff_perf, eff_fan) = match self.state.lock() {
+            Ok(mut st) => {
+                st.fps = fps_snap.clone();
+                (
+                    st.telemetry.clone(),
+                    st.effective_performance_mode,
+                    st.effective_fan_mode,
+                )
+            }
+            Err(_) => return false,
+        };
+        self.overlay_series.push_sample(
+            now_secs,
+            f64::from(self.cfg.overlay.graph_window_secs),
+            &snap,
+            &fps_snap,
+        );
+        let frame = self.build_overlay_frame_data(&snap, &fps_snap, eff_perf, eff_fan);
+        self.overlay_hud.set_enabled_and_update(frame);
+
+        let key = (fps_snap.source, fps_snap.fps.map(|f| f.round() as i32));
+        if self.last_overlay_repaint_key != Some(key) {
+            self.last_overlay_repaint_key = Some(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_battery_candidate(&mut self, mut candidate: BatteryConfig) {
+        if !check_hw_write_allowed(
+            self.safe_mode,
+            self.bios_writes_allowed,
+            true,
+            &self.state,
+            "Battery 0x2B",
+        ) {
+            self.publish_synced_config();
+            return;
+        }
+        let Ok(bat) = self.backends.battery.get_battery_status() else {
+            self.publish_synced_config();
+            if let Ok(mut st) = self.state.lock() {
+                st.set_toast("Failed reading battery status before hardware write", true);
+            }
+            return;
+        };
+        let prev_bat = self.last_committed_battery.clone();
+        let target =
+            self.battery_engine
+                .evaluate(&mut candidate, bat.charge_percent, bat.ac_connected);
+        if should_skip_battery_apply(bat.current_mode, self.last_applied_bat_mode, target) {
+            self.cfg.battery = candidate;
+            let _ = self
+                .backends
+                .os
+                .sync_battery_service_config(&self.cfg.battery);
+            record_history_entry(
+                &mut self.change_history,
+                &self.state,
+                ChangeDomain::BatteryLimit,
+                format_battery_summary(&prev_bat),
+                format_battery_summary(&self.cfg.battery),
+                RevertPayload::BatteryLimit {
+                    enabled: prev_bat.enabled,
+                    mode: prev_bat.mode,
+                    stop_threshold_pct: prev_bat.stop_threshold_pct,
+                    start_threshold_pct: prev_bat.start_threshold_pct,
+                    hold_when_shutdown: prev_bat.hold_when_shutdown,
+                    one_time_full_charge: prev_bat.one_time_full_charge,
+                    travel_charge_until_utc: prev_bat.travel_charge_until_utc,
+                    active_profile_id: prev_bat.active_profile_id,
+                },
+            );
+            self.last_committed_battery = self.cfg.battery.clone();
+            if let Ok(mut st) = self.state.lock() {
+                st.battery_status = Some(bat);
+                st.set_toast(format!("Battery charge mode -> {target:?}"), false);
+            }
+            self.publish_synced_config();
+            return;
+        }
+
+        record_hw_write_attempt(
+            &self.crash_guard,
+            &self.crash_guard_path,
+            &mut self.hw_applied_recorded,
+        );
+        let res = self.backends.battery.set_charge_mode(target);
+        if res.is_ok() {
+            self.cfg.battery = candidate;
+            let _ = self
+                .backends
+                .os
+                .sync_battery_service_config(&self.cfg.battery);
+            self.last_applied_bat_mode = Some(target);
+            record_history_entry(
+                &mut self.change_history,
+                &self.state,
+                ChangeDomain::BatteryLimit,
+                format_battery_summary(&prev_bat),
+                format_battery_summary(&self.cfg.battery),
+                RevertPayload::BatteryLimit {
+                    enabled: prev_bat.enabled,
+                    mode: prev_bat.mode,
+                    stop_threshold_pct: prev_bat.stop_threshold_pct,
+                    start_threshold_pct: prev_bat.start_threshold_pct,
+                    hold_when_shutdown: prev_bat.hold_when_shutdown,
+                    one_time_full_charge: prev_bat.one_time_full_charge,
+                    travel_charge_until_utc: prev_bat.travel_charge_until_utc,
+                    active_profile_id: prev_bat.active_profile_id,
+                },
+            );
+            self.last_committed_battery = self.cfg.battery.clone();
+        }
+        if let Ok(refreshed) = self.backends.battery.get_battery_status() {
+            if let Ok(mut st) = self.state.lock() {
+                st.battery_status = Some(refreshed);
+            }
+        }
+        self.publish_synced_config();
+        record_result(
+            &self.state,
+            res,
+            format!("Battery charge mode -> {target:?}"),
+        );
+    }
+
+    fn apply_lighting_candidate(&mut self, candidate: LightingConfig) {
+        if !check_hw_write_allowed(
+            self.safe_mode,
+            self.bios_writes_allowed,
+            true,
+            &self.state,
+            "Keyboard Lighting",
+        ) {
+            self.publish_synced_config();
+            return;
+        }
+        let prev_light = self.last_committed_lighting.clone();
+        record_hw_write_attempt(
+            &self.crash_guard,
+            &self.crash_guard_path,
+            &mut self.hw_applied_recorded,
+        );
+        let res = self.backends.kbd.set_backlight(
+            candidate.enabled,
+            candidate.brightness_pct,
+            &candidate.zones,
+        );
+        if res.is_ok() {
+            self.cfg.lighting = candidate;
+            self.last_kbd_write_at = Some(Instant::now());
+            self.keyboard_dimmed_by_auto_profile = false;
+            if self.app_profile_engine.active_rule().is_some() {
+                self.app_profile_engine.mark_manual_lighting();
+                if let Ok(mut st) = self.state.lock() {
+                    st.active_app_profile_overridden = true;
+                }
+            }
+            record_history_entry(
+                &mut self.change_history,
+                &self.state,
+                ChangeDomain::KeyboardLighting,
+                format_lighting_summary(&prev_light),
+                format_lighting_summary(&self.cfg.lighting),
+                RevertPayload::KeyboardLighting {
+                    enabled: prev_light.enabled,
+                    brightness_pct: prev_light.brightness_pct,
+                    zones: prev_light.zones,
+                },
+            );
+            self.last_committed_lighting = self.cfg.lighting.clone();
+        }
+        self.publish_synced_config();
+        record_result(&self.state, res, "Keyboard lighting updated".to_string());
+    }
+
     fn apply_startup_saved_settings(&mut self) {
         if self.safe_mode.is_some() {
             tracing::info!("Safe Mode active; skipping saved startup hardware restore");
@@ -3886,48 +4524,66 @@ impl WorkerEngine {
         }
 
         if self.bios_writes_allowed {
-            let eff_cpu = self.cfg.thermal_fan.fan_mode;
-            let eff_gpu = effective_gpu_fan_mode(&self.cfg, None);
-            if eff_cpu != FanMode::Auto || eff_gpu != FanMode::Auto {
-                let cpu_curve = self.cfg.thermal_fan.custom_curve.clone();
-                let gpu_curve = self.cfg.thermal_fan.gpu_custom_curve.clone();
-                let (hw_mode, cpu_target_pct, gpu_target_pct) =
-                    resolve_independent_dual_fan_targets(
-                        eff_cpu,
-                        eff_gpu,
-                        &snap,
-                        &cpu_curve,
-                        &gpu_curve,
-                        Some(self.cfg.thermal_fan.manual_speed_pct),
-                        Some(self.cfg.thermal_fan.gpu_manual_speed_pct),
-                        self.cfg.thermal_fan.link_cpu_gpu_fans,
-                        &mut self.cpu_curve_smoother,
-                        &mut self.gpu_curve_smoother,
-                        true,
-                        true,
-                    );
-                record_hw_write_attempt(
-                    &self.crash_guard,
-                    &self.crash_guard_path,
-                    &mut self.hw_applied_recorded,
+            if !self.cfg.thermal_fan.restore_fan_on_startup {
+                // Leave fans in BIOS Auto on cold boot while preserving saved custom curves.
+                self.cfg.thermal_fan.fan_mode = FanMode::Auto;
+                self.cfg.thermal_fan.gpu_fan_mode = FanMode::Auto;
+                if let Ok(mut st) = self.state.lock() {
+                    st.effective_fan_mode = FanMode::Auto;
+                    st.effective_gpu_fan_mode = FanMode::Auto;
+                }
+                self.publish_synced_config();
+                tracing::info!(
+                    "Startup fan restore disabled; leaving fans in BIOS Auto with saved curves preserved"
                 );
-                let cool_hint = self.current_allow_zero_rpm(&snap);
-                match self.backends.thermal.set_dual_fan_mode_with_cool_hint(
-                    hw_mode,
-                    cpu_target_pct,
-                    gpu_target_pct,
-                    cool_hint,
-                ) {
-                    Ok(()) => {
-                        self.commit_fan_write_baseline(
-                            hw_mode,
-                            cpu_target_pct,
-                            gpu_target_pct,
-                            cool_hint,
+            } else {
+                let eff_cpu = self.cfg.thermal_fan.fan_mode;
+                let eff_gpu = effective_gpu_fan_mode(
+                    &self.cfg,
+                    None,
+                    self.app_profile_engine.manual_overrides(),
+                );
+                if eff_cpu != FanMode::Auto || eff_gpu != FanMode::Auto {
+                    let cpu_curve = self.cfg.thermal_fan.custom_curve.clone();
+                    let gpu_curve = self.cfg.thermal_fan.gpu_custom_curve.clone();
+                    let (hw_mode, cpu_target_pct, gpu_target_pct) =
+                        resolve_independent_dual_fan_targets(
+                            eff_cpu,
+                            eff_gpu,
+                            &snap,
+                            &cpu_curve,
+                            &gpu_curve,
+                            Some(self.cfg.thermal_fan.manual_speed_pct),
+                            Some(self.cfg.thermal_fan.gpu_manual_speed_pct),
+                            self.cfg.thermal_fan.link_cpu_gpu_fans,
+                            &mut self.cpu_curve_smoother,
+                            &mut self.gpu_curve_smoother,
+                            true,
+                            true,
                         );
-                    }
-                    Err(err) => {
-                        tracing::warn!("Startup fan mode restore failed: {err}");
+                    record_hw_write_attempt(
+                        &self.crash_guard,
+                        &self.crash_guard_path,
+                        &mut self.hw_applied_recorded,
+                    );
+                    let cool_hint = self.current_allow_zero_rpm(&snap);
+                    match self.backends.thermal.set_dual_fan_mode_with_cool_hint(
+                        hw_mode,
+                        cpu_target_pct,
+                        gpu_target_pct,
+                        cool_hint,
+                    ) {
+                        Ok(()) => {
+                            self.commit_fan_write_baseline(
+                                hw_mode,
+                                cpu_target_pct,
+                                gpu_target_pct,
+                                cool_hint,
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!("Startup fan mode restore failed: {err}");
+                        }
                     }
                 }
             }
@@ -4179,8 +4835,11 @@ impl WorkerEngine {
         if let Ok(mut st) = self.state.lock() {
             st.effective_performance_mode = self.cfg.thermal_fan.performance_mode;
             st.effective_fan_mode = self.cfg.thermal_fan.fan_mode;
-            st.effective_gpu_fan_mode =
-                effective_gpu_fan_mode(&self.cfg, self.app_profile_engine.active_rule());
+            st.effective_gpu_fan_mode = effective_gpu_fan_mode(
+                &self.cfg,
+                self.app_profile_engine.active_rule(),
+                self.app_profile_engine.manual_overrides(),
+            );
             st.auto_applied_revision = st.auto_applied_revision.wrapping_add(1);
         }
 
@@ -4261,14 +4920,18 @@ impl WorkerEngine {
                         (baseline.fan_mode, rest_gpu)
                     } else {
                         (
-                            effective_fan_mode(&self.cfg, None),
-                            effective_gpu_fan_mode(&self.cfg, None),
+                            effective_fan_mode(&self.cfg, None, ManualProfileOverrides::default()),
+                            effective_gpu_fan_mode(
+                                &self.cfg,
+                                None,
+                                ManualProfileOverrides::default(),
+                            ),
                         )
                     }
                 } else {
                     (
-                        effective_fan_mode(&self.cfg, None),
-                        effective_gpu_fan_mode(&self.cfg, None),
+                        effective_fan_mode(&self.cfg, None, ManualProfileOverrides::default()),
+                        effective_gpu_fan_mode(&self.cfg, None, ManualProfileOverrides::default()),
                     )
                 };
 
@@ -4295,6 +4958,7 @@ impl WorkerEngine {
                 if let Ok(mut st) = self.state.lock() {
                     st.active_app_profile = Some(label.clone());
                     st.active_app_profile_id = Some(rule.id.clone());
+                    st.active_app_profile_overridden = false;
                     st.effective_performance_mode = rule.performance_mode;
                     st.effective_fan_mode = eff_cpu_fan;
                     st.effective_gpu_fan_mode = eff_gpu_fan;
@@ -4357,6 +5021,7 @@ impl WorkerEngine {
                 if let Ok(mut st) = self.state.lock() {
                     st.active_app_profile = None;
                     st.active_app_profile_id = None;
+                    st.active_app_profile_overridden = false;
                     st.effective_performance_mode = baseline.performance_mode;
                     st.effective_fan_mode = baseline.fan_mode;
                     st.effective_gpu_fan_mode = restore_gpu_mode;
@@ -4999,6 +5664,8 @@ fn latest_wins_kind(cmd: &WorkerCommand) -> Option<u8> {
         WorkerCommand::SetRefreshRate(_) => Some(5),
         WorkerCommand::SetCpuBoost(_) => Some(6),
         WorkerCommand::PollExternalHardwareState => Some(7),
+        WorkerCommand::ApplyBatteryConfig(_) => Some(8),
+        WorkerCommand::ApplyLightingConfig(_) => Some(9),
         _ => None,
     }
 }
@@ -5033,14 +5700,17 @@ fn is_barrier_command(cmd: &WorkerCommand) -> bool {
             | WorkerCommand::DownloadAndVerifyUpdate
             | WorkerCommand::ApplyStagedUpdate
             | WorkerCommand::OpenReleasePage(_)
+            | WorkerCommand::ToggleOverlay
     )
 }
+
+const LATEST_WINS_SLOTS: usize = 10;
 
 fn coalesce_segment(seg: Vec<WorkerCommand>, out: &mut Vec<WorkerCommand>) {
     if seg.is_empty() {
         return;
     }
-    let mut last_idx_by_kind = [None::<usize>; 7];
+    let mut last_idx_by_kind = [None::<usize>; LATEST_WINS_SLOTS];
     for (idx, cmd) in seg.iter().enumerate() {
         if let Some(kind) = latest_wins_kind(cmd) {
             last_idx_by_kind[kind as usize] = Some(idx);

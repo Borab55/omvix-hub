@@ -20,9 +20,21 @@ pub const DEFAULT_SENSOR_LOSS_TIMEOUT_SECS: u64 = 6;
 pub const MIN_GUARD_CPU_TEMP_C: u8 = 90;
 pub const MAX_GUARD_CPU_TEMP_C: u8 = 98;
 pub const DEFAULT_GUARD_CPU_TEMP_C: u8 = 95;
+pub const MIN_GUARD_GPU_TEMP_C: u8 = 80;
+pub const MAX_GUARD_GPU_TEMP_C: u8 = 92;
+pub const DEFAULT_GUARD_GPU_TEMP_C: u8 = 87;
+pub const MIN_GUARD_CHASSIS_TEMP_C: u8 = 50;
+pub const MAX_GUARD_CHASSIS_TEMP_C: u8 = 65;
+pub const DEFAULT_GUARD_CHASSIS_TEMP_C: u8 = 56;
 pub const MIN_GUARD_SUSTAIN_SECS: u8 = 10;
 pub const MAX_GUARD_SUSTAIN_SECS: u8 = 30;
 pub const DEFAULT_GUARD_SUSTAIN_SECS: u8 = 10;
+pub const MIN_GUARD_RELEASE_HYSTERESIS_C: u8 = 4;
+pub const MAX_GUARD_RELEASE_HYSTERESIS_C: u8 = 15;
+pub const DEFAULT_GUARD_RELEASE_HYSTERESIS_C: u8 = 8;
+
+/// Stalled-fan floor in BIOS `Auto` mode (allows quiet ~1300-1700 RPM operation without false trips).
+pub const AUTO_MODE_STALLED_FAN_RPM: u32 = 1200;
 
 /// Emergency Max Fan retry & RPM verification constants (R3).
 pub const GUARD_MAX_RETRIES: u8 = 3;
@@ -552,16 +564,51 @@ impl SensorLossGuard {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThermalGuardConfig {
+    pub enabled: bool,
     pub cpu_threshold_c: u8,
+    pub gpu_threshold_c: u8,
+    pub chassis_threshold_c: u8,
     pub sustain_secs: u8,
+    pub release_hysteresis_c: u8,
+    pub monitor_low_rpm: bool,
 }
 
 impl Default for ThermalGuardConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             cpu_threshold_c: DEFAULT_GUARD_CPU_TEMP_C,
+            gpu_threshold_c: DEFAULT_GUARD_GPU_TEMP_C,
+            chassis_threshold_c: DEFAULT_GUARD_CHASSIS_TEMP_C,
             sustain_secs: DEFAULT_GUARD_SUSTAIN_SECS,
+            release_hysteresis_c: DEFAULT_GUARD_RELEASE_HYSTERESIS_C,
+            monitor_low_rpm: true,
         }
+    }
+}
+
+impl ThermalGuardConfig {
+    /// Returns `(cpu_release_max_c, gpu_release_max_c, chassis_release_max_c)` below which
+    /// emergency Max Fan can release once sustained for 5 seconds.
+    pub fn release_thresholds_c(self) -> (f32, f32, f32) {
+        let cpu = self
+            .cpu_threshold_c
+            .clamp(MIN_GUARD_CPU_TEMP_C, MAX_GUARD_CPU_TEMP_C) as f32;
+        let gpu = self
+            .gpu_threshold_c
+            .clamp(MIN_GUARD_GPU_TEMP_C, MAX_GUARD_GPU_TEMP_C) as f32;
+        let chassis = self
+            .chassis_threshold_c
+            .clamp(MIN_GUARD_CHASSIS_TEMP_C, MAX_GUARD_CHASSIS_TEMP_C) as f32;
+        let hyst = self.release_hysteresis_c.clamp(
+            MIN_GUARD_RELEASE_HYSTERESIS_C,
+            MAX_GUARD_RELEASE_HYSTERESIS_C,
+        ) as f32;
+        (
+            (cpu - hyst).max(70.0),
+            (gpu - hyst).max(68.0),
+            (chassis - (hyst * 0.5).max(3.0)).max(42.0),
+        )
     }
 }
 
@@ -617,6 +664,19 @@ impl ThermalSafetyGuard {
         fan_rpms: &[u32],
         now_secs: f64,
     ) -> ThermalGuardDecision {
+        if !cfg.enabled {
+            self.cpu_hot_since_secs = None;
+            self.gpu_hot_since_secs = None;
+            self.chassis_hot_since_secs = None;
+            self.low_rpm_since_secs = None;
+            self.cooled_since_secs = None;
+            if self.active {
+                self.active = false;
+                return ThermalGuardDecision::ReleaseEmergency;
+            }
+            return ThermalGuardDecision::NoChange;
+        }
+
         let cpu_c = cpu_c.filter(|t| t.is_finite());
         let gpu_c = gpu_c.filter(|t| t.is_finite());
         let chassis_c = chassis_c.filter(|t| t.is_finite());
@@ -625,6 +685,12 @@ impl ThermalSafetyGuard {
         let cpu_thresh = cfg
             .cpu_threshold_c
             .clamp(MIN_GUARD_CPU_TEMP_C, MAX_GUARD_CPU_TEMP_C) as f32;
+        let gpu_thresh = cfg
+            .gpu_threshold_c
+            .clamp(MIN_GUARD_GPU_TEMP_C, MAX_GUARD_GPU_TEMP_C) as f32;
+        let chassis_thresh =
+            cfg.chassis_threshold_c
+                .clamp(MIN_GUARD_CHASSIS_TEMP_C, MAX_GUARD_CHASSIS_TEMP_C) as f32;
         let sustain = cfg
             .sustain_secs
             .clamp(MIN_GUARD_SUSTAIN_SECS, MAX_GUARD_SUSTAIN_SECS) as f64;
@@ -637,25 +703,27 @@ impl ThermalSafetyGuard {
         );
         let gpu_sustained = track_sustained(
             &mut self.gpu_hot_since_secs,
-            gpu_c.is_some_and(|t| t >= 86.0),
+            gpu_c.is_some_and(|t| t >= gpu_thresh),
             now_secs,
             5.0,
         );
         let chassis_sustained = track_sustained(
             &mut self.chassis_hot_since_secs,
-            chassis_c.is_some_and(|t| t >= 54.0),
+            chassis_c.is_some_and(|t| t >= chassis_thresh),
             now_secs,
             5.0,
         );
 
-        let (low_rpm_cond, low_rpm_req_secs) = if fan_mode == FanMode::Auto {
-            let all_fans_low =
-                !fan_rpms.is_empty() && fan_rpms.iter().all(|&r| r < MIN_GUARD_FAN_RPM);
-            let heavy_thermal_load = cpu_c.is_some_and(|t| t >= 85.0)
-                || gpu_c.is_some_and(|t| t >= 80.0)
-                || chassis_c.is_some_and(|t| t >= 50.0)
-                || (cpu_c.is_none() && cpu_power_w.is_some_and(|w| w >= 70.0));
-            (all_fans_low && heavy_thermal_load, 5.0)
+        let (low_rpm_cond, low_rpm_req_secs) = if !cfg.monitor_low_rpm {
+            (false, 5.0)
+        } else if fan_mode == FanMode::Auto {
+            let all_fans_stalled =
+                !fan_rpms.is_empty() && fan_rpms.iter().all(|&r| r < AUTO_MODE_STALLED_FAN_RPM);
+            let heavy_thermal_load = cpu_c.is_some_and(|t| t >= 90.0)
+                || gpu_c.is_some_and(|t| t >= 83.0)
+                || chassis_c.is_some_and(|t| t >= 52.0)
+                || (cpu_c.is_none() && cpu_power_w.is_some_and(|w| w >= 75.0));
+            (all_fans_stalled && heavy_thermal_load, 10.0)
         } else {
             let cpu_warm = cpu_c.is_some_and(|t| t >= 78.0)
                 || chassis_c.is_some_and(|t| t >= 48.0)
@@ -686,9 +754,9 @@ impl ThermalSafetyGuard {
                 sustain.round() as u32
             ))
         } else if gpu_sustained {
-            Some("GPU >= 86°C for 5s".to_string())
+            Some(format!("GPU >= {gpu_thresh:.0}°C for 5s"))
         } else if chassis_sustained {
-            Some("Chassis >= 54°C for 5s".to_string())
+            Some(format!("Chassis >= {chassis_thresh:.0}°C for 5s"))
         } else if low_rpm_sustained {
             Some("Fan < 1800 RPM under thermal load".to_string())
         } else {
@@ -705,7 +773,8 @@ impl ThermalSafetyGuard {
         }
 
         if self.active {
-            let release_cpu_max = (cpu_thresh - 12.0).min(78.0);
+            let (release_cpu_max, release_gpu_max, release_chassis_max) =
+                cfg.release_thresholds_c();
             let cpu_needs_airflow = cpu_c.is_some_and(|t| t > 65.0)
                 || chassis_c.is_some_and(|t| t > 44.0)
                 || (cpu_c.is_none() && cpu_power_w.is_some_and(|w| w >= 45.0));
@@ -723,8 +792,8 @@ impl ThermalSafetyGuard {
             let has_any_temp = cpu_c.is_some() || gpu_c.is_some() || chassis_c.is_some();
             let cooled = has_any_temp
                 && cpu_c.is_none_or(|t| t <= release_cpu_max)
-                && gpu_c.is_none_or(|t| t <= 74.0)
-                && chassis_c.is_none_or(|t| t <= 46.0)
+                && gpu_c.is_none_or(|t| t <= release_gpu_max)
+                && chassis_c.is_none_or(|t| t <= release_chassis_max)
                 && (fan_mode == FanMode::Auto || !relevant_fan_stalled);
 
             if track_sustained(&mut self.cooled_since_secs, cooled, now_secs, 5.0) {
@@ -761,7 +830,7 @@ enum GuardRetryPhase {
 pub struct GuardMaxRetryController {
     phase: GuardRetryPhase,
     attempts_done: u8,
-    baseline_max_rpm: u32,
+    baseline_rpms: Vec<u32>,
 }
 
 impl Default for GuardMaxRetryController {
@@ -775,7 +844,7 @@ impl GuardMaxRetryController {
         Self {
             phase: GuardRetryPhase::Idle,
             attempts_done: 0,
-            baseline_max_rpm: 0,
+            baseline_rpms: Vec::new(),
         }
     }
 
@@ -789,7 +858,7 @@ impl GuardMaxRetryController {
 
     pub fn begin_engage(&mut self, baseline_rpms: &[u32], _now_secs: f64) {
         self.attempts_done = 0;
-        self.baseline_max_rpm = baseline_rpms.iter().copied().max().unwrap_or(0);
+        self.baseline_rpms = baseline_rpms.to_vec();
         self.phase = GuardRetryPhase::Idle;
     }
 
@@ -834,20 +903,38 @@ impl GuardMaxRetryController {
             GuardRetryPhase::VerifyingRpm {
                 verify_deadline_secs,
             } => {
-                let cur_max = current_rpms.iter().copied().max().unwrap_or(0);
-                let target_floor = fan_max_rpms
-                    .iter()
-                    .copied()
-                    .max()
-                    .map(|m| m.saturating_mul(55) / 100)
-                    .unwrap_or(2800)
-                    .max(2400);
+                // Verify each physical fan channel individually so a stalled second fan cannot
+                // hide behind another channel hitting full RPM, while ignoring phantom channels
+                // whose reported capability max RPM is 0 (e.g. single-fan Victus slot #2).
+                let active_channels: Vec<usize> = if current_rpms.is_empty() {
+                    Vec::new()
+                } else {
+                    let non_phantom: Vec<usize> = (0..current_rpms.len())
+                        .filter(|&i| fan_max_rpms.get(i).copied() != Some(0))
+                        .collect();
+                    if non_phantom.is_empty() {
+                        vec![0]
+                    } else {
+                        non_phantom
+                    }
+                };
 
-                if !current_rpms.is_empty()
-                    && cur_max >= MIN_GUARD_FAN_RPM
-                    && (cur_max >= self.baseline_max_rpm.saturating_add(400)
-                        || cur_max >= target_floor)
-                {
+                let all_channels_verified = !active_channels.is_empty()
+                    && active_channels.iter().all(|&i| {
+                        let cur = current_rpms[i];
+                        let baseline = self.baseline_rpms.get(i).copied().unwrap_or(0);
+                        let target_floor = fan_max_rpms
+                            .get(i)
+                            .copied()
+                            .filter(|&m| m > 0)
+                            .map(|m| m.saturating_mul(55) / 100)
+                            .unwrap_or(2800)
+                            .max(2400);
+                        cur >= MIN_GUARD_FAN_RPM
+                            && (cur >= baseline.saturating_add(400) || cur >= target_floor)
+                    });
+
+                if all_channels_verified {
                     self.phase = GuardRetryPhase::Verified;
                     return GuardMaxAction::Verified;
                 }
@@ -1011,6 +1098,7 @@ mod tests {
         let cfg = ThermalGuardConfig {
             cpu_threshold_c: 95,
             sustain_secs: 10,
+            ..Default::default()
         };
 
         // Cool idle or momentary CPU watt spikes on Auto must NOT trip the guard
@@ -1105,13 +1193,13 @@ mod tests {
         );
         assert!(g.is_active());
 
-        // Still warm (83°C) -> no release even after 6s
+        // Still warm (89°C vs 87°C release cutoff) -> no release even after 6s
         for step in 1..=6 {
             assert_eq!(
                 g.evaluate(
                     cfg,
                     FanMode::CustomCurve,
-                    Some(83.0),
+                    Some(89.0),
                     Some(60.0),
                     Some(45.0),
                     Some(30.0),
@@ -1294,6 +1382,34 @@ mod tests {
         assert_eq!(
             rc4.tick(&[400, 400], &[5800, 6100], 4.0),
             GuardMaxAction::RetryMax { attempt: 2 }
+        );
+    }
+
+    #[test]
+    fn guard_max_retry_controller_requires_all_physical_channels_and_skips_phantom_slot() {
+        // Dual-fan chassis: Fan #0 hits 4600 RPM while Fan #1 stays stalled at 1200 RPM -> must NOT verify.
+        let mut dual = GuardMaxRetryController::new();
+        dual.begin_engage(&[1200, 1200], 0.0);
+        assert_eq!(dual.record_attempt_result(true, 0.0), GuardMaxAction::Wait);
+        assert_eq!(
+            dual.tick(&[4600, 1200], &[5800, 6100], 1.5),
+            GuardMaxAction::Wait
+        );
+        assert_eq!(
+            dual.tick(&[4600, 1200], &[5800, 6100], 4.0),
+            GuardMaxAction::RetryMax { attempt: 2 }
+        );
+
+        // Single-fan Victus chassis: Fan #0 spins up while phantom Fan #1 reports 0 RPM with max 0.
+        let mut single = GuardMaxRetryController::new();
+        single.begin_engage(&[1500, 0], 0.0);
+        assert_eq!(
+            single.record_attempt_result(true, 0.0),
+            GuardMaxAction::Wait
+        );
+        assert_eq!(
+            single.tick(&[3800, 0], &[5800, 0], 1.5),
+            GuardMaxAction::Verified
         );
     }
 
@@ -1568,5 +1684,228 @@ mod tests {
             Some(true),
             false
         ));
+    }
+
+    #[test]
+    fn guard_disabled_never_engages_and_immediately_releases_active_guard() {
+        let mut g = ThermalSafetyGuard::new();
+        let disabled = ThermalGuardConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        for step in 0..15 {
+            assert_eq!(
+                g.evaluate(
+                    disabled,
+                    FanMode::Auto,
+                    Some(98.0),
+                    Some(90.0),
+                    Some(60.0),
+                    Some(90.0),
+                    &[0, 0],
+                    step as f64,
+                ),
+                ThermalGuardDecision::NoChange
+            );
+        }
+        assert!(!g.is_active());
+
+        // Engage under enabled config, then disable -> releases on next tick
+        let enabled = ThermalGuardConfig::default();
+        assert_eq!(
+            g.evaluate(
+                enabled,
+                FanMode::Manual,
+                Some(97.0),
+                Some(70.0),
+                Some(42.0),
+                Some(75.0),
+                &[4000, 4000],
+                20.0,
+            ),
+            ThermalGuardDecision::NoChange
+        );
+        assert_eq!(
+            g.evaluate(
+                enabled,
+                FanMode::Manual,
+                Some(97.0),
+                Some(70.0),
+                Some(42.0),
+                Some(75.0),
+                &[4000, 4000],
+                30.5,
+            ),
+            ThermalGuardDecision::EngageEmergencyMax("CPU >= 95°C for 10s".to_string())
+        );
+        assert!(g.is_active());
+
+        assert_eq!(
+            g.evaluate(
+                disabled,
+                FanMode::Max,
+                Some(97.0),
+                Some(70.0),
+                Some(42.0),
+                Some(75.0),
+                &[5800, 5800],
+                31.0,
+            ),
+            ThermalGuardDecision::ReleaseEmergency
+        );
+        assert!(!g.is_active());
+    }
+
+    #[test]
+    fn guard_auto_mode_ignores_quiet_bios_rpm_and_catches_stalled_fans_after_10s() {
+        let mut g = ThermalSafetyGuard::new();
+        let cfg = ThermalGuardConfig::default();
+
+        // 1500 RPM at 86C CPU in BIOS Auto (above 1200 RPM stall threshold) must NOT false-trip
+        for t in [0.0, 3.0, 6.0, 9.0, 12.0] {
+            assert_eq!(
+                g.evaluate(
+                    cfg,
+                    FanMode::Auto,
+                    Some(86.0),
+                    Some(75.0),
+                    Some(48.0),
+                    Some(45.0),
+                    &[1500, 1500],
+                    t,
+                ),
+                ThermalGuardDecision::NoChange
+            );
+        }
+        assert!(!g.is_active());
+
+        // Truly stalled fans (< 1200 RPM) under heavy thermal load in Auto engage only after 10s
+        assert_eq!(
+            g.evaluate(
+                cfg,
+                FanMode::Auto,
+                Some(91.0),
+                Some(78.0),
+                Some(50.0),
+                Some(65.0),
+                &[800, 800],
+                20.0,
+            ),
+            ThermalGuardDecision::NoChange
+        );
+        assert_eq!(
+            g.evaluate(
+                cfg,
+                FanMode::Auto,
+                Some(91.0),
+                Some(78.0),
+                Some(50.0),
+                Some(65.0),
+                &[800, 800],
+                26.0,
+            ),
+            ThermalGuardDecision::NoChange
+        );
+        assert_eq!(
+            g.evaluate(
+                cfg,
+                FanMode::Auto,
+                Some(91.0),
+                Some(78.0),
+                Some(50.0),
+                Some(65.0),
+                &[800, 800],
+                30.5,
+            ),
+            ThermalGuardDecision::EngageEmergencyMax(
+                "Fan < 1800 RPM under thermal load".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn guard_custom_gpu_chassis_thresholds_and_hysteresis_release() {
+        let mut g = ThermalSafetyGuard::new();
+        let cfg = ThermalGuardConfig {
+            gpu_threshold_c: 90,
+            chassis_threshold_c: 60,
+            release_hysteresis_c: 6,
+            monitor_low_rpm: false,
+            ..Default::default()
+        };
+
+        // At GPU 88C and Chassis 57C (below custom 90C / 60C), guard stays idle
+        for t in [0.0, 3.0, 6.0, 9.0] {
+            assert_eq!(
+                g.evaluate(
+                    cfg,
+                    FanMode::Auto,
+                    Some(76.0),
+                    Some(88.0),
+                    Some(57.0),
+                    Some(40.0),
+                    &[3800, 3800],
+                    t,
+                ),
+                ThermalGuardDecision::NoChange
+            );
+        }
+        assert!(!g.is_active());
+
+        // Cross custom GPU >= 90C for 5s -> engages
+        assert_eq!(
+            g.evaluate(
+                cfg,
+                FanMode::Auto,
+                Some(76.0),
+                Some(90.0),
+                Some(55.0),
+                Some(40.0),
+                &[4200, 4200],
+                10.0,
+            ),
+            ThermalGuardDecision::NoChange
+        );
+        assert_eq!(
+            g.evaluate(
+                cfg,
+                FanMode::Auto,
+                Some(76.0),
+                Some(90.0),
+                Some(55.0),
+                Some(40.0),
+                &[4200, 4200],
+                15.5,
+            ),
+            ThermalGuardDecision::EngageEmergencyMax("GPU >= 90°C for 5s".to_string())
+        );
+
+        // GPU 84C / Chassis 56C (<= 90 - 6 = 84C and <= 60 - 3 = 57C) releases after 5s
+        assert_eq!(
+            g.evaluate(
+                cfg,
+                FanMode::Auto,
+                Some(74.0),
+                Some(84.0),
+                Some(56.0),
+                Some(35.0),
+                &[5000, 5000],
+                20.0,
+            ),
+            ThermalGuardDecision::NoChange
+        );
+        assert_eq!(
+            g.evaluate(
+                cfg,
+                FanMode::Auto,
+                Some(74.0),
+                Some(84.0),
+                Some(56.0),
+                Some(35.0),
+                &[5000, 5000],
+                25.5,
+            ),
+            ThermalGuardDecision::ReleaseEmergency
+        );
     }
 }

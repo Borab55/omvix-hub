@@ -10,6 +10,7 @@ pub mod history;
 pub mod i18n;
 pub mod logging;
 pub mod models;
+pub mod overlay;
 pub mod support_bundle;
 pub mod telemetry_csv;
 pub mod thermal;
@@ -30,6 +31,10 @@ pub use logging::{
     LogConfig, LogHandle, LogLevel, SizeRotatingWriter,
 };
 pub use models::*;
+pub use overlay::{
+    FpsSnapshot, FpsSource, FpsTracker, OverlayConfig, OverlayLayout, OverlayPosition,
+    SparklineRing,
+};
 pub use telemetry_csv::TelemetryCsvRow;
 pub use traits::*;
 pub use updater::{

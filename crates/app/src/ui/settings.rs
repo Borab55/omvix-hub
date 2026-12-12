@@ -151,17 +151,17 @@ pub fn render(
         ui.add_space(4.0);
 
         ui.horizontal_wrapped(|ui| {
+            let mut next_autostart = cfg.general.start_with_windows;
             if feature_toggle_button(
                 ui,
                 &i18n.t("common.start_with_windows"),
-                &mut cfg.general.start_with_windows,
+                &mut next_autostart,
                 &i18n.t("common.enabled"),
                 &theme_snapshot,
             )
             .changed()
             {
-                on_save();
-                on_cmd(WorkerCommand::SetAutostart(cfg.general.start_with_windows));
+                on_cmd(WorkerCommand::SetAutostart(next_autostart));
             }
             if st.installed_copy_status.task_exists {
                 status_badge(ui, &i18n.t("settings.autostart_elevated_badge"), ok_c);
@@ -483,6 +483,14 @@ pub fn render(
                             ..
                         } => {
                             status_badge(ui, &i18n.t("updates.sig_valid"), ok_c);
+                            ui.weak(format!("{subject} ({thumbprint})"));
+                        }
+                        UpdateSignatureStatus::UnpinnedSigner {
+                            subject,
+                            thumbprint,
+                            ..
+                        } => {
+                            status_badge(ui, &i18n.t("updates.sig_unpinned"), warn_c);
                             ui.weak(format!("{subject} ({thumbprint})"));
                         }
                         UpdateSignatureStatus::UnsignedSha256Only => {

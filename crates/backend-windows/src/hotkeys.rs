@@ -89,6 +89,13 @@ pub fn parse_shortcut(spec: &str) -> Result<(HOT_KEY_MODIFIERS, u32)> {
     }
 
     let key = vk.ok_or_else(|| OmvixError::Config(format!("Shortcut `{spec}` missing key")))?;
+    let is_function_key = (0x70..=0x87).contains(&key);
+    let has_non_shift_modifier = (mods & (MOD_CONTROL | MOD_ALT | MOD_WIN)) != HOT_KEY_MODIFIERS(0);
+    if !is_function_key && !has_non_shift_modifier {
+        return Err(OmvixError::Config(format!(
+            "Shortcut `{spec}` must include Ctrl, Alt, or Win (only F1-F24 may omit them)"
+        )));
+    }
     Ok((mods, key))
 }
 
@@ -312,6 +319,17 @@ mod tests {
         assert!(parse_shortcut("Ctrl+").is_err());
         assert!(parse_shortcut("Ctrl+InvalidKeyName").is_err());
         assert!(parse_shortcut("Ctrl+A+B").is_err());
+
+        // Non-function keys require at least one Ctrl/Alt/Win modifier, whereas F1..=F24 may stand alone or use Shift.
+        assert!(parse_shortcut("O").is_err());
+        assert!(parse_shortcut("Shift+O").is_err());
+        assert!(parse_shortcut("Space").is_err());
+        assert_eq!(
+            parse_shortcut("F9").unwrap(),
+            (HOT_KEY_MODIFIERS(0), 0x70 + 8)
+        );
+        assert_eq!(parse_shortcut("Shift+F10").unwrap(), (MOD_SHIFT, 0x70 + 9));
+        assert_eq!(parse_shortcut("Win+O").unwrap(), (MOD_WIN, b'O' as u32));
     }
 
     #[test]
