@@ -5,6 +5,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en.json/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-12
+
+### Added
+- **Anti-Cheat-Safe On-Screen FPS & Resource Overlay HUD (`omvix-core`, `omvix-windows`, `omvix-hub`):**
+  - Added real-time Windows ETW (`Microsoft-Windows-DXGI` Present_Start IDs `42`/`55` and `Microsoft-Windows-D3D9` ID `1`) FPS, frametime, and `1% low` tracking (`EtwFpsMonitor` + `FpsTracker`) with zero DLL injection and graceful `RequiresAdmin` fallback.
+  - Added a click-through, double-buffered Win32 `WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` GDI HUD (`OverlayHudController`) supporting 6 screen anchors, configurable X/Y margins, Compact Stack / Horizontal Bar layouts, `25–100%` opacity, `80–150%` scale, 11 selectable metrics, and per-metric `10–60s` sparkline mini-graphs.
+  - Added **Monitor -> On-Screen Overlay** (`MonitorSubTab::Overlay`), a global toggle hotkey (`Ctrl+Shift+F`, works while hidden in tray), and a system tray menu toggle (`TrayAction::ToggleOverlay`).
+- **Configurable Thermal Safety Guard & Advanced Cooling Controls (`omvix-core`, `omvix-hub`):**
+  - Consolidated all cooling and overheat guard controls under **Fans + Power -> CPU -> Advanced Cooling & Safety Settings**: direct Thermal Guard enable/disable switch (with immediate active-emergency release and safety warning), configurable GPU (`80–92°C`, default `87°C`) & Chassis (`50–65°C`, default `56°C`) thresholds, release hysteresis tolerance (`4–15°C`, default `8°C`) with live release preview, custom keep-alive interval slider (`15–110s`), low-RPM stall monitoring toggle, optional BIOS `Auto` override toggle, and enriched guard/rejection telemetry logs.
+
+### Changed
+- **0 Hz Event-Driven Tray & Zero-Clone Hidden Fast Path (`omvix-hub`):**
+  - Replaced the `80 ms` (`12.5 Hz`) tray polling loop with event-driven `MenuEvent` / `TrayIconEvent` handlers (`TrayController::install_event_handlers`), added visibility-only label updates (`update_visibility_label`), and bypassed deep `SharedState` clones and `egui` layout passes while hidden in tray (`BackgroundTickSync` + `apply_background_tick_sync`).
+- **Startup Fan Restore Toggle (`omvix-core`, `omvix-hub`):** Added `restore_fan_on_startup` under Advanced Cooling Settings so cold boots can optionally preserve BIOS `Auto` without erasing saved curves.
+
+### Fixed
+- **Duplicate Startup & Zombie Tray Icons (`crates/app/src/tray.rs`, `main.rs`, `autostart.rs`):**
+  - Guarded tray creation with `is_shell_tray_ready()` and a bounded shell-ready wake waiter, safely cleaned up leaked `tray_icon_app` HWNDs (`cleanup_leaked_tray_hwnd`) on transient `Shell_NotifyIconW` failures so late `"TaskbarCreated"` broadcasts cannot spawn duplicate zombie icons, tore down `TrayController` before closing cleanly in `begin_quit`, and removed any stale `HKCU\Run` duplicate startup entry even when the elevated Scheduled Task already validates.
+- **Thermal Guard False Positives & Lockups (`omvix-core`, `omvix-hub`):**
+  - Raised BIOS `Auto` low-RPM stall floor (`< 1200 RPM` sustained for `10s` under heavy load) to stop false Emergency Max Fan trips during quiet BIOS fan curves, and allowed user `FanMode::Auto` switches to immediately release an active guard override by default.
+- **UI & Security Hardening (`omvix-core`, `omvix-windows`, `omvix-hub`):**
+  - Fixed cockpit header laptop model truncation (`ui/cockpit.rs`) and completed reparse-point, path-confinement, updater TLS/signature, PawnIO, hotkey, app-profile, and `BatteryService` reliability hardening.
+
 ## [0.8.0] - 2026-11-27
 
 ### Added
