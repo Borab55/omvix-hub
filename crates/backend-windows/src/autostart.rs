@@ -320,21 +320,25 @@ pub fn install_or_update_gui_copy(source_exe: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
-/// Queries whether the protected `Program Files` GUI copy and Scheduled Task exist, match,
-/// or are older than the currently running executable.
-pub fn query_installed_copy_status() -> InstalledCopyStatus {
-    let installed = paths::installed_gui_exe();
+/// Builds runtime location and protected-copy status from explicit executable paths.
+pub(crate) fn build_installed_copy_status(
+    current_exe: Option<&Path>,
+    installed: &Path,
+    task_exists: bool,
+) -> InstalledCopyStatus {
     let installed_exists = installed.is_file();
-    let running_from_installed = std::env::current_exe()
-        .ok()
-        .is_some_and(|cur| installed_exists && same_file(&cur, &installed));
+    let running_from_installed =
+        current_exe.is_some_and(|cur| installed_exists && same_file(cur, installed));
+    let portable_flag_present = current_exe
+        .and_then(|p| p.parent())
+        .is_some_and(|dir| dir.join("portable.flag").is_file());
+    let runtime_mode =
+        omvix_core::classify_runtime_mode(running_from_installed, portable_flag_present);
 
     let installed_is_outdated = if !running_from_installed && installed_exists {
         match (
-            std::env::current_exe()
-                .ok()
-                .and_then(|cur| fs::metadata(cur).ok()),
-            fs::metadata(&installed).ok(),
+            current_exe.and_then(|cur| fs::metadata(cur).ok()),
+            fs::metadata(installed).ok(),
         ) {
             (Some(cur_m), Some(inst_m)) => match (cur_m.modified().ok(), inst_m.modified().ok()) {
                 (Some(ct), Some(it)) => ct > it || (cur_m.len() != inst_m.len() && ct >= it),
@@ -346,15 +350,26 @@ pub fn query_installed_copy_status() -> InstalledCopyStatus {
         false
     };
 
-    let task_exists = is_elevated_task_autostart_enabled();
-
     InstalledCopyStatus {
         installed_path: installed.to_string_lossy().to_string(),
         installed_exists,
         running_from_installed,
         installed_is_outdated,
         task_exists,
+        current_exe_path: current_exe
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        runtime_mode,
     }
+}
+
+/// Queries whether the protected `Program Files` GUI copy and Scheduled Task exist, match,
+/// or are older than the currently running executable.
+pub fn query_installed_copy_status() -> InstalledCopyStatus {
+    let current_exe = std::env::current_exe().ok();
+    let installed = paths::installed_gui_exe();
+    let task_exists = is_elevated_task_autostart_enabled();
+    build_installed_copy_status(current_exe.as_deref(), &installed, task_exists)
 }
 
 /// Returns `true` if the elevated Windows Task Scheduler startup task (`OmvixHub`) exists.
@@ -605,5 +620,74 @@ mod tests {
             TaskSchedulerSession::connect().is_ok(),
             "ITaskService COM session should connect to root folder"
         );
+    }
+
+    #[test]
+    fn build_installed_copy_status_classifies_portable_installed_and_custom_modes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("omvix_copy_status_test_{nanos}"));
+        let portable_dir = root.join("portable");
+        let installed_dir = root.join("installed");
+        let custom_dir = root.join("custom");
+        fs::create_dir_all(&portable_dir).unwrap();
+        fs::create_dir_all(&installed_dir).unwrap();
+        fs::create_dir_all(&custom_dir).unwrap();
+
+        let installed_exe = installed_dir.join("omvix-hub.exe");
+        let portable_exe = portable_dir.join("omvix-hub.exe");
+        let custom_exe = custom_dir.join("omvix-hub.exe");
+        fs::write(&portable_exe, b"portable").unwrap();
+        fs::write(portable_dir.join("portable.flag"), b"").unwrap();
+        fs::write(&custom_exe, b"custom-newer-payload").unwrap();
+
+        // 1) Custom location with missing installed file
+        let st_missing = build_installed_copy_status(Some(&custom_exe), &installed_exe, false);
+        assert_eq!(
+            st_missing.runtime_mode,
+            omvix_core::AppRuntimeMode::CustomLocation
+        );
+        assert!(!st_missing.installed_exists);
+        assert!(!st_missing.running_from_installed);
+        assert!(!st_missing.installed_is_outdated);
+        assert_eq!(
+            st_missing.current_exe_path,
+            custom_exe.to_string_lossy().to_string()
+        );
+
+        // 2) Portable flag present
+        let st_portable = build_installed_copy_status(Some(&portable_exe), &installed_exe, false);
+        assert_eq!(
+            st_portable.runtime_mode,
+            omvix_core::AppRuntimeMode::Portable
+        );
+
+        // 3) Installed binary matches running executable
+        fs::write(&installed_exe, b"installed").unwrap();
+        let st_installed = build_installed_copy_status(Some(&installed_exe), &installed_exe, true);
+        assert_eq!(
+            st_installed.runtime_mode,
+            omvix_core::AppRuntimeMode::Installed
+        );
+        assert!(st_installed.installed_exists);
+        assert!(st_installed.running_from_installed);
+        assert!(!st_installed.installed_is_outdated);
+        assert!(st_installed.task_exists);
+
+        // 4) Custom executable with differing size and >= mtime marks installed copy outdated
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&custom_exe, b"custom-updated-binary-bytes").unwrap();
+        let st_outdated = build_installed_copy_status(Some(&custom_exe), &installed_exe, false);
+        assert_eq!(
+            st_outdated.runtime_mode,
+            omvix_core::AppRuntimeMode::CustomLocation
+        );
+        assert!(st_outdated.installed_exists);
+        assert!(!st_outdated.running_from_installed);
+        assert!(st_outdated.installed_is_outdated);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

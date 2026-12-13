@@ -10,9 +10,10 @@ use crate::worker::{SharedState, WorkerCommand};
 use egui::{RichText, ScrollArea, Slider, Ui};
 use omvix_core::updater::GITHUB_RELEASES_PAGE_URL;
 use omvix_core::{
-    clear_logs, tail_logs, total_log_bytes, AppConfig, I18n, LogLevel, UpdateSignatureStatus,
-    UpdateUiStatus,
+    clear_logs, tail_logs, total_log_bytes, AppConfig, AppRuntimeMode, I18n, LogLevel,
+    UpdateSignatureStatus, UpdateUiStatus,
 };
+use std::path::PathBuf;
 
 #[derive(Debug, Default, Clone)]
 pub struct SettingsThemeDraft {
@@ -168,37 +169,95 @@ pub fn render(
             }
         });
         ui.weak(RichText::new(i18n.t("settings.autostart_admin_note")).size(11.0));
-        if !st.installed_copy_status.installed_path.is_empty() {
+        ui.add_space(6.0);
+        if ui.button(i18n.t("settings.open_wizard")).clicked() {
+            actions.open_wizard = true;
+        }
+    });
+
+    ui.add_space(8.0);
+
+    // Runtime Location, Install Mode & Version Card
+    card_frame(&theme_snapshot).show(ui, |ui| {
+        let card_w = ui.available_width().max(260.0);
+        ui.set_width(card_w);
+        ui.set_max_width(card_w);
+
+        let copy = &st.installed_copy_status;
+        ui.horizontal_wrapped(|ui| {
+            section_title(ui, i18n.t("settings.runtime_info_title"), &theme_snapshot);
+            status_badge(
+                ui,
+                &format!("v{}", env!("CARGO_PKG_VERSION")),
+                accent_color(&theme_snapshot),
+            );
+            match copy.runtime_mode {
+                AppRuntimeMode::Installed => {
+                    status_badge(ui, &i18n.t("settings.runtime_mode_installed"), ok_c);
+                }
+                AppRuntimeMode::Portable => {
+                    status_badge(
+                        ui,
+                        &i18n.t("settings.runtime_mode_portable"),
+                        accent_color(&theme_snapshot),
+                    );
+                }
+                AppRuntimeMode::CustomLocation => {
+                    status_badge(ui, &i18n.t("settings.runtime_mode_custom"), warn_c);
+                }
+            }
+        });
+
+        let running_exe = if copy.current_exe_path.is_empty() {
+            std::env::current_exe()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default()
+        } else {
+            copy.current_exe_path.clone()
+        };
+        if !running_exe.is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("{}:", i18n.t("settings.running_exe_path")));
+                ui.add(egui::Label::new(RichText::new(&running_exe).monospace()).wrap());
+                if let Some(parent) = PathBuf::from(&running_exe).parent() {
+                    if ui.button(i18n.t("battery.service_open_folder")).clicked() {
+                        open_folder_in_explorer(parent);
+                    }
+                }
+            });
+        }
+
+        if !copy.installed_path.is_empty() {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("{}:", i18n.t("settings.installed_copy_path")));
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&st.installed_copy_status.installed_path).monospace(),
+                ui.add(egui::Label::new(RichText::new(&copy.installed_path).monospace()).wrap());
+                if !copy.installed_exists {
+                    status_badge(ui, &i18n.t("settings.installed_status_missing"), warn_c);
+                } else if copy.installed_is_outdated {
+                    status_badge(ui, &i18n.t("settings.installed_status_outdated"), warn_c);
+                } else {
+                    status_badge(ui, &i18n.t("settings.installed_status_current"), ok_c);
+                }
+                if !copy.running_from_installed
+                    && pill_button(
+                        ui,
+                        &i18n.t("settings.update_installed_copy"),
+                        copy.installed_is_outdated,
+                        &theme_snapshot,
                     )
-                    .wrap(),
-                );
-                if pill_button(
-                    ui,
-                    &i18n.t("settings.update_installed_copy"),
-                    st.installed_copy_status.installed_is_outdated,
-                    &theme_snapshot,
-                )
-                .clicked()
+                    .clicked()
                 {
                     on_cmd(WorkerCommand::UpdateInstalledCopy);
                 }
             });
-            if st.installed_copy_status.installed_is_outdated {
+            if copy.installed_is_outdated {
                 ui.colored_label(
                     warn_c,
                     RichText::new(i18n.t("settings.installed_copy_outdated")).size(11.5),
                 );
             }
-        }
-        ui.add_space(6.0);
-        if ui.button(i18n.t("settings.open_wizard")).clicked() {
-            actions.open_wizard = true;
         }
     });
 

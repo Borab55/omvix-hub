@@ -684,6 +684,29 @@ pub struct DiagnosticReport {
     pub probes: Vec<WmiProbeEntry>,
 }
 
+/// Runtime location/deployment classification of the active Omvix Hub binary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppRuntimeMode {
+    Installed,
+    Portable,
+    #[default]
+    CustomLocation,
+}
+
+/// Classifies the active runtime mode from installation and `portable.flag` indicators.
+pub fn classify_runtime_mode(
+    running_from_installed: bool,
+    portable_flag_present: bool,
+) -> AppRuntimeMode {
+    if portable_flag_present {
+        AppRuntimeMode::Portable
+    } else if running_from_installed {
+        AppRuntimeMode::Installed
+    } else {
+        AppRuntimeMode::CustomLocation
+    }
+}
+
 /// Installation & autostart integrity status for the protected `Program Files` GUI copy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstalledCopyStatus {
@@ -692,6 +715,8 @@ pub struct InstalledCopyStatus {
     pub running_from_installed: bool,
     pub installed_is_outdated: bool,
     pub task_exists: bool,
+    pub current_exe_path: String,
+    pub runtime_mode: AppRuntimeMode,
 }
 
 #[cfg(test)]
@@ -863,6 +888,20 @@ mod tests {
         assert_eq!(
             WindowsPowerOverlay::BestPerformance.guid_u128(),
             0xded574b5_45a0_4f42_8737_46345c09c238
+        );
+    }
+
+    #[test]
+    fn classify_runtime_mode_covers_all_combinations() {
+        assert_eq!(classify_runtime_mode(false, true), AppRuntimeMode::Portable);
+        assert_eq!(classify_runtime_mode(true, true), AppRuntimeMode::Portable);
+        assert_eq!(
+            classify_runtime_mode(true, false),
+            AppRuntimeMode::Installed
+        );
+        assert_eq!(
+            classify_runtime_mode(false, false),
+            AppRuntimeMode::CustomLocation
         );
     }
 }
