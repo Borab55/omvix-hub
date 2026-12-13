@@ -35,6 +35,10 @@ CloseApplicationsFilter=omvix-hub.exe,omvix-cli.exe
 RestartApplications=no
 VersionInfoVersion={#AppVersion}.0
 VersionInfoProductName=Omvix Hub
+#ifdef UseSignTool
+SignTool=omvix_sign $f
+SignedUninstaller=yes
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
