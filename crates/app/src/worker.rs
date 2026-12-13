@@ -1422,7 +1422,11 @@ impl WorkerEngine {
 
             let is_admin = system_info::is_process_elevated();
             if is_admin {
-                if let Ok(exe) = std::env::current_exe() {
+                if omvix_core::is_portable_mode() {
+                    tracing::info!(
+                        "Portable mode active; skipping Program Files autostart task repair"
+                    );
+                } else if let Ok(exe) = std::env::current_exe() {
                     if let Err(err) = omvix_windows::autostart::verify_and_repair_autostart_task(
                         &exe,
                         self.cfg.general.start_with_windows,
@@ -3314,17 +3318,24 @@ impl WorkerEngine {
                 );
             }
             WorkerCommand::UpdateInstalledCopy => {
-                let res = std::env::current_exe()
-                    .map_err(Into::into)
-                    .and_then(|exe| omvix_windows::autostart::install_or_update_gui_copy(&exe))
-                    .and_then(|installed| {
-                        if self.cfg.general.start_with_windows
-                            || omvix_windows::autostart::is_elevated_task_autostart_enabled()
-                        {
-                            omvix_windows::autostart::create_elevated_task(&installed)?;
-                        }
-                        Ok(())
-                    });
+                let res = if omvix_core::is_portable_mode() {
+                    Err(omvix_core::OmvixError::Config(
+                        "Portable mode is active (portable.flag detected); copying into Program Files is disabled."
+                            .to_string(),
+                    ))
+                } else {
+                    std::env::current_exe()
+                        .map_err(Into::into)
+                        .and_then(|exe| omvix_windows::autostart::install_or_update_gui_copy(&exe))
+                        .and_then(|installed| {
+                            if self.cfg.general.start_with_windows
+                                || omvix_windows::autostart::is_elevated_task_autostart_enabled()
+                            {
+                                omvix_windows::autostart::create_elevated_task(&installed)?;
+                            }
+                            Ok(())
+                        })
+                };
                 let copy_status = omvix_windows::autostart::query_installed_copy_status();
                 if let Ok(mut st) = self.state.lock() {
                     st.installed_copy_status = copy_status;

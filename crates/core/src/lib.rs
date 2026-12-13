@@ -11,6 +11,7 @@ pub mod i18n;
 pub mod logging;
 pub mod models;
 pub mod overlay;
+pub mod portable;
 pub mod support_bundle;
 pub mod telemetry_csv;
 pub mod thermal;
@@ -34,6 +35,11 @@ pub use models::*;
 pub use overlay::{
     FpsSnapshot, FpsSource, FpsTracker, OverlayConfig, OverlayLayout, OverlayPosition,
     SparklineRing,
+};
+pub use portable::{
+    is_portable_mode, is_portable_mode_for_exe, portable_data_dir, portable_data_dir_for_exe,
+    resolve_config_path_for_exe, resolve_log_dir_for_exe, PORTABLE_DATA_DIR_NAME,
+    PORTABLE_FLAG_FILE,
 };
 pub use telemetry_csv::TelemetryCsvRow;
 pub use traits::*;

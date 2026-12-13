@@ -151,24 +151,34 @@ pub fn render(
         });
         ui.add_space(4.0);
 
-        ui.horizontal_wrapped(|ui| {
-            let mut next_autostart = cfg.general.start_with_windows;
-            if feature_toggle_button(
-                ui,
-                &i18n.t("common.start_with_windows"),
-                &mut next_autostart,
-                &i18n.t("common.enabled"),
-                &theme_snapshot,
-            )
-            .changed()
-            {
-                on_cmd(WorkerCommand::SetAutostart(next_autostart));
-            }
-            if st.installed_copy_status.task_exists {
-                status_badge(ui, &i18n.t("settings.autostart_elevated_badge"), ok_c);
-            }
+        let is_portable = st.installed_copy_status.runtime_mode == AppRuntimeMode::Portable;
+        ui.add_enabled_ui(!is_portable, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let mut next_autostart = cfg.general.start_with_windows;
+                if feature_toggle_button(
+                    ui,
+                    &i18n.t("common.start_with_windows"),
+                    &mut next_autostart,
+                    &i18n.t("common.enabled"),
+                    &theme_snapshot,
+                )
+                .changed()
+                {
+                    on_cmd(WorkerCommand::SetAutostart(next_autostart));
+                }
+                if st.installed_copy_status.task_exists {
+                    status_badge(ui, &i18n.t("settings.autostart_elevated_badge"), ok_c);
+                }
+            });
         });
-        ui.weak(RichText::new(i18n.t("settings.autostart_admin_note")).size(11.0));
+        if is_portable {
+            ui.colored_label(
+                warn_c,
+                RichText::new(i18n.t("settings.portable_autostart_disabled")).size(11.0),
+            );
+        } else {
+            ui.weak(RichText::new(i18n.t("settings.autostart_admin_note")).size(11.0));
+        }
         ui.add_space(6.0);
         if ui.button(i18n.t("settings.open_wizard")).clicked() {
             actions.open_wizard = true;
@@ -184,6 +194,7 @@ pub fn render(
         ui.set_max_width(card_w);
 
         let copy = &st.installed_copy_status;
+        let is_portable = copy.runtime_mode == AppRuntimeMode::Portable;
         ui.horizontal_wrapped(|ui| {
             section_title(ui, i18n.t("settings.runtime_info_title"), &theme_snapshot);
             status_badge(
@@ -228,6 +239,26 @@ pub fn render(
             });
         }
 
+        if is_portable {
+            if let Some(data_dir) = omvix_core::portable_data_dir() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("{}:", i18n.t("settings.portable_data_path")));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(data_dir.to_string_lossy().as_ref()).monospace(),
+                        )
+                        .wrap(),
+                    );
+                    if ui.button(i18n.t("battery.service_open_folder")).clicked() {
+                        open_folder_in_explorer(&data_dir);
+                    }
+                });
+            }
+            ui.add_space(2.0);
+            ui.weak(RichText::new(i18n.t("settings.portable_mode_note")).size(11.0));
+        }
+
         if !copy.installed_path.is_empty() {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -240,7 +271,8 @@ pub fn render(
                 } else {
                     status_badge(ui, &i18n.t("settings.installed_status_current"), ok_c);
                 }
-                if !copy.running_from_installed
+                if !is_portable
+                    && !copy.running_from_installed
                     && pill_button(
                         ui,
                         &i18n.t("settings.update_installed_copy"),
@@ -252,7 +284,7 @@ pub fn render(
                     on_cmd(WorkerCommand::UpdateInstalledCopy);
                 }
             });
-            if copy.installed_is_outdated {
+            if !is_portable && copy.installed_is_outdated {
                 ui.colored_label(
                     warn_c,
                     RichText::new(i18n.t("settings.installed_copy_outdated")).size(11.5),

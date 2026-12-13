@@ -1043,16 +1043,27 @@ fn allocate_corrupt_backup_path(path: &Path, stamp: &str) -> PathBuf {
 
 impl AppConfig {
     pub fn default_config_path() -> PathBuf {
-        #[cfg(target_os = "windows")]
-        if let Some(app_data) = std::env::var_os("APPDATA") {
-            return PathBuf::from(app_data).join("OmvixHub").join("config.toml");
-        }
+        let fallback = {
+            #[cfg(target_os = "windows")]
+            if let Some(app_data) = std::env::var_os("APPDATA") {
+                PathBuf::from(app_data).join("OmvixHub").join("config.toml")
+            } else if let Some(dirs) = ProjectDirs::from("io", "omvix", "OmvixHub") {
+                dirs.config_dir().join("config.toml")
+            } else {
+                PathBuf::from("omvix-config.toml")
+            }
+            #[cfg(not(target_os = "windows"))]
+            if let Some(dirs) = ProjectDirs::from("io", "omvix", "OmvixHub") {
+                dirs.config_dir().join("config.toml")
+            } else {
+                PathBuf::from("omvix-config.toml")
+            }
+        };
 
-        if let Some(dirs) = ProjectDirs::from("io", "omvix", "OmvixHub") {
-            return dirs.config_dir().join("config.toml");
-        }
-
-        PathBuf::from("omvix-config.toml")
+        crate::portable::resolve_config_path_for_exe(
+            std::env::current_exe().ok().as_deref(),
+            fallback,
+        )
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self> {
