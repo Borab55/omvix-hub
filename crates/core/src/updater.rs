@@ -443,6 +443,8 @@ fn is_hub_exe_asset(name: &str) -> bool {
         && !lower.contains("cli")
         && !lower.contains("service")
         && !lower.contains("svc")
+        && !lower.contains("setup")
+        && !lower.contains("installer")
 }
 
 fn is_hub_zip_asset(name: &str) -> bool {
@@ -975,5 +977,16 @@ mod tests {
             "https://github.com/borabozkus/hp-omen-hub-lite/releases?tag=v1&foo=bar"
         )
         .is_err());
+    }
+
+    #[test]
+    fn is_hub_exe_asset_excludes_setup_and_installer_binaries() {
+        assert!(is_hub_exe_asset("omvix-hub.exe"));
+        assert!(is_hub_exe_asset("omvix-hub-v0.8.2.exe"));
+        assert!(!is_hub_exe_asset("OmvixHub-v0.8.2-Setup.exe"));
+        assert!(!is_hub_exe_asset("omvix-hub-setup.exe"));
+        assert!(!is_hub_exe_asset("omvix-hub-installer.exe"));
+        assert!(!is_hub_exe_asset("omvix-cli.exe"));
+        assert!(!is_hub_exe_asset("omvix-battery-svc.exe"));
     }
 }

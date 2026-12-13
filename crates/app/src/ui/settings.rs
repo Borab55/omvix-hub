@@ -291,6 +291,10 @@ pub fn render(
                 );
             }
         }
+        if copy.runtime_mode == AppRuntimeMode::Installed {
+            ui.add_space(4.0);
+            ui.weak(RichText::new(i18n.t("settings.installed_uninstall_note")).size(11.0));
+        }
     });
 
     ui.add_space(8.0);

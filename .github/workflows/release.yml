@@ -158,6 +158,9 @@ jobs:
           New-Item -ItemType Directory -Path 'dist' | Out-Null
           New-Item -ItemType Directory -Path 'dist\zip-stage' | Out-Null
 
+          $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+          $setupName = "OmvixHub-v$ver-Setup.exe"
+
           Copy-Item 'target\release\omvix-hub.exe' 'dist\omvix-hub.exe'
           Copy-Item 'target\release\omvix-cli.exe' 'dist\omvix-cli.exe'
 
@@ -165,14 +168,47 @@ jobs:
           Copy-Item 'target\release\omvix-cli.exe' 'dist\zip-stage\omvix-cli.exe'
           Copy-Item 'README.md' 'dist\zip-stage\README.md'
           Copy-Item 'CHANGELOG.md' 'dist\zip-stage\CHANGELOG.md'
+          New-Item -ItemType File -Path 'dist\zip-stage\portable.flag' -Force | Out-Null
 
           Compress-Archive -Path 'dist\zip-stage\*' -DestinationPath 'dist\omvix-hub-windows-x64.zip' -Force
           Remove-Item -Recurse -Force 'dist\zip-stage'
 
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed installing Inno Setup via choco ($LASTEXITCODE)"
+            }
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw 'Inno Setup compiler (ISCC.exe) not found.'
+          }
+
+          $absDist = (Resolve-Path 'dist').Path
+          & $iscc "/DAppVersion=$ver" "/DBinDir=$absDist" "/DOutputDir=$absDist" 'installer\omvix-hub.iss'
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+          if (-not (Test-Path (Join-Path 'dist' $setupName))) {
+            throw "Expected installer $setupName was not generated"
+          }
+
           $lines = @(
             'omvix-hub.exe',
             'omvix-cli.exe',
-            'omvix-hub-windows-x64.zip'
+            'omvix-hub-windows-x64.zip',
+            $setupName
           ) | ForEach-Object {
             $hash = (Get-FileHash -Algorithm SHA256 -Path (Join-Path 'dist' $_)).Hash.ToLowerInvariant()
             "$hash  $_"
@@ -219,11 +255,14 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:GITHUB_REF_NAME
+          $ver = $tag.TrimStart('v')
+          $setupAsset = "dist\OmvixHub-v$ver-Setup.exe"
           $isPrerelease = $tag -match '-'
           $assets = @(
             'dist\omvix-hub.exe',
             'dist\omvix-cli.exe',
             'dist\omvix-hub-windows-x64.zip',
+            $setupAsset,
             'dist\SHA256SUMS.txt'
           )
 

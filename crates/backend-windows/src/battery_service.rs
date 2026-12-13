@@ -582,11 +582,10 @@ pub fn restart_service() -> Result<String> {
     Ok("OmvixBatteryService restarted".to_string())
 }
 
-/// Stops and deletes `OmvixBatteryService` from SCM, restores `0x2B Auto`, and removes all files & folders
-/// under `C:\Program Files\OmvixHub` and `C:\ProgramData\OmvixHub` with zero leftover traces.
-pub fn uninstall_service_zero_trace() -> Result<String> {
-    require_admin("uninstall OmvixBatteryService")?;
-
+/// Stops and deletes `OmvixBatteryService` from SCM, waiting briefly for SCM purge.
+/// Returns `true` if a service handle was opened and deleted (best-effort).
+pub(crate) fn stop_and_delete_scm_service() -> bool {
+    let mut deleted = false;
     if let Ok(scm_raw) =
         unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
     {
@@ -603,8 +602,9 @@ pub fn uninstall_service_zero_trace() -> Result<String> {
         } {
             let svc = ScHandleGuard(svc_raw);
             let _ = stop_and_wait(svc.0);
-            if let Err(err) = unsafe { DeleteService(svc.0) } {
-                tracing::warn!("DeleteService warning: {err}");
+            match unsafe { DeleteService(svc.0) } {
+                Ok(()) => deleted = true,
+                Err(err) => tracing::warn!("DeleteService warning: {err}"),
             }
             drop(svc);
 
@@ -623,11 +623,68 @@ pub fn uninstall_service_zero_trace() -> Result<String> {
             }
         }
     }
+    deleted
+}
 
-    // Restore factory 0x2B Auto normal charging so battery is never left locked after uninstall
+/// Restores factory `0x2B Auto` charging so the battery is never left locked after service removal.
+pub(crate) fn restore_battery_auto_best_effort() {
     if let Err(err) = WindowsBatteryBackend::new().set_charge_mode(BatteryChargeMode::Auto) {
         tracing::warn!("Could not reset 0x2B to Auto during uninstall: {err}");
     }
+}
+
+/// Stops and deletes `OmvixBatteryService`, restores `0x2B Auto`, and removes the service binary
+/// and `C:\ProgramData\OmvixHub` without deleting the installed Inno Setup GUI application.
+pub fn uninstall_service_only() -> Result<String> {
+    require_admin("uninstall OmvixBatteryService")?;
+
+    let _ = stop_and_delete_scm_service();
+    restore_battery_auto_best_effort();
+
+    let mut deferred_reboot = false;
+    let exe_path = paths::installed_service_exe();
+    if exe_path.exists() {
+        let current = std::env::current_exe().ok();
+        let is_self = current
+            .as_deref()
+            .is_some_and(|cur| same_file(cur, &exe_path));
+        if is_self {
+            if schedule_delete_on_reboot(&exe_path) {
+                deferred_reboot = true;
+            }
+        } else if !crate::security_fs::is_reparse_point(&exe_path)
+            && while_in_use(|| fs::remove_file(&exe_path)).is_err()
+            && schedule_delete_on_reboot(&exe_path)
+        {
+            deferred_reboot = true;
+        }
+    }
+
+    let d_dir = paths::omvix_program_data_dir();
+    if d_dir.exists()
+        && while_in_use(|| crate::security_fs::remove_dir_tree_no_reparse(&d_dir)).is_err()
+        && schedule_delete_on_reboot(&d_dir)
+    {
+        deferred_reboot = true;
+    }
+
+    let msg = if deferred_reboot {
+        "Service removed & 0x2B Auto restored; locked service files scheduled for deletion on reboot"
+            .to_string()
+    } else {
+        "OmvixBatteryService & ProgramData removed (0x2B Auto restored)".to_string()
+    };
+    tracing::info!(%msg);
+    Ok(msg)
+}
+
+/// Stops and deletes `OmvixBatteryService` from SCM, restores `0x2B Auto`, and removes all files & folders
+/// under `C:\Program Files\OmvixHub` and `C:\ProgramData\OmvixHub` with zero leftover traces.
+pub fn uninstall_service_zero_trace() -> Result<String> {
+    require_admin("uninstall OmvixBatteryService")?;
+
+    let _ = stop_and_delete_scm_service();
+    restore_battery_auto_best_effort();
 
     let mut deferred_reboot = false;
     crate::autostart::remove_autostart_and_installed_copy();

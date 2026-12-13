@@ -43,6 +43,8 @@ pub mod tuning;
 #[cfg(windows)]
 pub mod unelevated;
 #[cfg(windows)]
+pub mod uninstall;
+#[cfg(windows)]
 pub mod updater;
 #[cfg(windows)]
 pub mod wmi_bios;

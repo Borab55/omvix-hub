@@ -616,6 +616,8 @@ pub fn render(
 
         ui.add_enabled_ui(!st.battery_service_busy, |ui| {
             let installed = svc.state != BatteryServiceState::NotInstalled;
+            let is_installed_app =
+                st.installed_copy_status.runtime_mode == omvix_core::AppRuntimeMode::Installed;
             if !installed {
                 ui.horizontal_wrapped(|ui| {
                     if pill_button(ui, &i18n.t("battery.service_install"), true, t).clicked() {
@@ -624,7 +626,8 @@ pub fn render(
                         on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
                         on_cmd(WorkerCommand::InstallBatteryService);
                     }
-                    if (svc.exe_exists || svc.data_dir_exists)
+                    if !is_installed_app
+                        && (svc.exe_exists || svc.data_dir_exists)
                         && ui
                             .button(
                                 RichText::new(i18n.t("battery.service_clean_leftovers"))
@@ -659,19 +662,25 @@ pub fn render(
                 });
 
                 ui.add_space(6.0);
+                let uninstall_btn_key = if is_installed_app {
+                    "battery.service_uninstall_installed"
+                } else {
+                    "battery.service_uninstall_zero"
+                };
+                let uninstall_desc_key = if is_installed_app {
+                    "battery.service_uninstall_installed_desc"
+                } else {
+                    "battery.service_uninstall_confirm_desc"
+                };
                 if !draft.confirm_uninstall_service {
                     if ui
-                        .button(
-                            RichText::new(i18n.t("battery.service_uninstall_zero")).color(err_c),
-                        )
+                        .button(RichText::new(i18n.t(uninstall_btn_key)).color(err_c))
                         .clicked()
                     {
                         draft.confirm_uninstall_service = true;
                     }
                 } else {
-                    ui.weak(
-                        RichText::new(i18n.t("battery.service_uninstall_confirm_desc")).size(11.0),
-                    );
+                    ui.weak(RichText::new(i18n.t(uninstall_desc_key)).size(11.0));
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .button(

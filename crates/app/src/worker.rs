@@ -3268,13 +3268,27 @@ impl WorkerEngine {
                 );
             }
             WorkerCommand::UninstallBatteryServiceZeroTrace => {
+                let is_installed_app = omvix_windows::autostart::query_installed_copy_status()
+                    .runtime_mode
+                    == omvix_core::AppRuntimeMode::Installed;
+                let (task_label, action): (&str, fn() -> Result<String>) = if is_installed_app {
+                    (
+                        "Removing OmvixBatteryService...",
+                        omvix_windows::battery_service::uninstall_service_only,
+                    )
+                } else {
+                    (
+                        "Removing OmvixBatteryService & cleaning all traces...",
+                        omvix_windows::battery_service::uninstall_service_zero_trace,
+                    )
+                };
                 spawn_battery_service_task(
                     &self.state,
                     self_tx,
                     ctx,
                     window_visible,
-                    "Removing OmvixBatteryService & cleaning all traces...",
-                    omvix_windows::battery_service::uninstall_service_zero_trace,
+                    task_label,
+                    action,
                 );
             }
             WorkerCommand::RefreshBatteryService => {
@@ -3394,7 +3408,15 @@ impl WorkerEngine {
                     .backends
                     .os
                     .set_win_power_overlay(WindowsPowerOverlay::Balanced);
-                if omvix_windows::battery_service::is_service_installed()
+                let is_installed_app = omvix_windows::autostart::query_installed_copy_status()
+                    .runtime_mode
+                    == omvix_core::AppRuntimeMode::Installed;
+                if is_installed_app {
+                    if omvix_windows::battery_service::is_service_installed() {
+                        let _ = omvix_windows::battery_service::uninstall_service_only();
+                    }
+                    omvix_windows::autostart::remove_autostart_entries_only();
+                } else if omvix_windows::battery_service::is_service_installed()
                     || omvix_windows::battery_service::has_service_leftovers()
                 {
                     let _ = omvix_windows::battery_service::uninstall_service_zero_trace();

@@ -500,11 +500,42 @@ pub fn verify_and_repair_autostart_task(current_exe: &Path, config_enabled: bool
     Ok(true)
 }
 
-/// Removes the Windows Scheduled Task, legacy Run key, and protected Program Files GUI copy.
-pub fn remove_autostart_and_installed_copy() {
+/// Removes the Windows Scheduled Task and legacy Run key without touching files under
+/// `C:\Program Files\OmvixHub`.
+pub fn remove_autostart_entries_only() {
     let _ = delete_elevated_task();
     let installed = paths::installed_gui_exe();
     let _ = set_registry_autostart(false, &installed);
+}
+
+/// Registers the elevated Task Scheduler startup task pointing to `exe_path` and clears any
+/// stale non-elevated `HKCU\Run` entry. Used by the installer `--register-autostart` flow.
+pub fn register_installed_autostart_task(exe_path: &Path) -> Result<()> {
+    if omvix_core::is_portable_mode_for_exe(exe_path) {
+        return Err(OmvixError::Config(
+            "Portable mode is active (portable.flag detected); Program Files autostart installation is disabled."
+                .to_string(),
+        ));
+    }
+    if !is_process_elevated() {
+        return Err(OmvixError::PermissionDenied(
+            "Administrator privileges are required to register the elevated startup task."
+                .to_string(),
+        ));
+    }
+    create_elevated_task(exe_path)?;
+    let _ = set_registry_autostart(false, exe_path);
+    let _ = set_registry_autostart(false, &paths::installed_gui_exe());
+    tracing::info!(
+        target = %exe_path.display(),
+        "Registered elevated Task Scheduler startup task"
+    );
+    Ok(())
+}
+
+/// Removes the Windows Scheduled Task, legacy Run key, and protected Program Files GUI copy.
+pub fn remove_autostart_and_installed_copy() {
+    remove_autostart_entries_only();
 
     let dir = paths::install_dir();
     if crate::security_fs::is_reparse_point(&dir) {
