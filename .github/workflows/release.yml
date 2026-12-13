@@ -392,6 +392,32 @@ jobs:
           [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path 'dist').Path 'SHA256SUMS.txt'), $lines, $utf8NoBom)
           Get-Content 'dist\SHA256SUMS.txt'
 
+      - name: Generate WinGet manifests for release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ steps.signing_cfg.outputs.version }}'
+          $setupAsset = "dist\OmvixHub-v$ver-Setup.exe"
+          $outDir = "winget-dist\manifests\b\Borab55\OmvixHub\$ver"
+
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-winget-manifest.ps1 `
+            -Version $ver `
+            -InstallerPath $setupAsset `
+            -OutputDir $outDir `
+            -RequireNonZeroHash
+          if ($LASTEXITCODE -ne 0) {
+            throw "WinGet manifest generation failed with exit code $LASTEXITCODE"
+          }
+
+          if (Get-Command winget.exe -ErrorAction SilentlyContinue) {
+            winget validate --manifest $outDir
+            if ($LASTEXITCODE -ne 0) {
+              throw "winget validate failed with exit code $LASTEXITCODE"
+            }
+          } else {
+            Write-Host 'winget.exe not installed on runner; skipped CLI schema check (PowerShell validator passed).'
+          }
+
       - name: Prepare release notes
         shell: pwsh
         env:
@@ -481,4 +507,11 @@ jobs:
         with:
           name: omvix-hub-release-${{ github.ref_name }}
           path: dist/*
+          retention-days: 30
+
+      - name: Upload WinGet manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: omvix-hub-winget-manifests-${{ github.ref_name }}
+          path: winget-dist/manifests
           retention-days: 30
