@@ -84,22 +84,36 @@ impl LogConfig {
 }
 
 /// Returns the platform-appropriate log directory:
+/// - Portable Mode (`portable.flag` beside exe): `<exe_dir>\data\logs`
 /// - Windows: `%LOCALAPPDATA%\OmvixHub\logs`
 /// - Linux: `~/.local/state/omvix-hub/logs` (or XDG data/cache fallback)
 pub fn default_log_dir() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local_app_data).join("OmvixHub").join("logs");
-    }
-
-    if let Some(dirs) = ProjectDirs::from("io", "omvix", "OmvixHub") {
-        if let Some(state_dir) = dirs.state_dir() {
-            return state_dir.join("logs");
+    let fallback = {
+        #[cfg(target_os = "windows")]
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            PathBuf::from(local_app_data).join("OmvixHub").join("logs")
+        } else if let Some(dirs) = ProjectDirs::from("io", "omvix", "OmvixHub") {
+            if let Some(state_dir) = dirs.state_dir() {
+                state_dir.join("logs")
+            } else {
+                dirs.data_local_dir().join("logs")
+            }
+        } else {
+            std::env::temp_dir().join("omvix-hub").join("logs")
         }
-        return dirs.data_local_dir().join("logs");
-    }
+        #[cfg(not(target_os = "windows"))]
+        if let Some(dirs) = ProjectDirs::from("io", "omvix", "OmvixHub") {
+            if let Some(state_dir) = dirs.state_dir() {
+                state_dir.join("logs")
+            } else {
+                dirs.data_local_dir().join("logs")
+            }
+        } else {
+            std::env::temp_dir().join("omvix-hub").join("logs")
+        }
+    };
 
-    std::env::temp_dir().join("omvix-hub").join("logs")
+    crate::portable::resolve_log_dir_for_exe(std::env::current_exe().ok().as_deref(), fallback)
 }
 
 struct InnerWriter {

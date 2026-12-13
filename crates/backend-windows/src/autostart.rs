@@ -264,6 +264,12 @@ pub fn build_elevated_task_xml(exe_path: &Path) -> Vec<u8> {
 /// renames the active `.exe` to `omvix-hub.exe.old` first so Windows allows writing the fresh binary,
 /// then deletes `.old` or schedules `MOVEFILE_DELAY_UNTIL_REBOOT` cleanup.
 pub fn install_or_update_gui_copy(source_exe: &Path) -> Result<PathBuf> {
+    if omvix_core::is_portable_mode_for_exe(source_exe) {
+        return Err(OmvixError::Config(
+            "Portable mode is active (portable.flag detected); copying into Program Files is disabled."
+                .to_string(),
+        ));
+    }
     if !is_process_elevated() {
         return Err(OmvixError::PermissionDenied(
             "Administrator privileges are required to install or update the Program Files copy."
@@ -329,9 +335,7 @@ pub(crate) fn build_installed_copy_status(
     let installed_exists = installed.is_file();
     let running_from_installed =
         current_exe.is_some_and(|cur| installed_exists && same_file(cur, installed));
-    let portable_flag_present = current_exe
-        .and_then(|p| p.parent())
-        .is_some_and(|dir| dir.join("portable.flag").is_file());
+    let portable_flag_present = current_exe.is_some_and(omvix_core::is_portable_mode_for_exe);
     let runtime_mode =
         omvix_core::classify_runtime_mode(running_from_installed, portable_flag_present);
 
@@ -454,6 +458,13 @@ fn delete_elevated_task() -> Result<()> {
 /// Verifies on startup that any enabled elevated Scheduled Task points ONLY to the admin-protected
 /// `C:\Program Files\OmvixHub\omvix-hub.exe` copy and repairs missing/stale paths (B7 + S1).
 pub fn verify_and_repair_autostart_task(current_exe: &Path, config_enabled: bool) -> Result<bool> {
+    if omvix_core::is_portable_mode_for_exe(current_exe) {
+        tracing::debug!(
+            exe = %current_exe.display(),
+            "Portable mode active (portable.flag detected); skipping Program Files autostart task repair"
+        );
+        return Ok(false);
+    }
     if !is_process_elevated() {
         return Ok(false);
     }
@@ -523,6 +534,12 @@ pub fn remove_autostart_and_installed_copy() {
 
 pub fn set_autostart(enabled: bool, exe_path: &Path) -> Result<()> {
     if enabled {
+        if omvix_core::is_portable_mode_for_exe(exe_path) {
+            return Err(OmvixError::Config(
+                "Portable mode is active (portable.flag detected); Program Files autostart installation is disabled."
+                    .to_string(),
+            ));
+        }
         if is_process_elevated() {
             let protected_target = install_or_update_gui_copy(exe_path)?;
             create_elevated_task(&protected_target)?;
@@ -687,6 +704,25 @@ mod tests {
         assert!(st_outdated.installed_exists);
         assert!(!st_outdated.running_from_installed);
         assert!(st_outdated.installed_is_outdated);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn portable_mode_disables_program_files_autostart_and_repair() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("omvix_portable_autostart_test_{nanos}"));
+        fs::create_dir_all(&root).unwrap();
+        let exe = root.join("omvix-hub.exe");
+        fs::write(&exe, b"portable").unwrap();
+        fs::write(root.join(omvix_core::PORTABLE_FLAG_FILE), b"").unwrap();
+
+        assert!(!verify_and_repair_autostart_task(&exe, true).unwrap());
+        assert!(install_or_update_gui_copy(&exe).is_err());
+        assert!(set_autostart(true, &exe).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

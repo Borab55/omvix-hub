@@ -787,6 +787,13 @@ fn main() {
         cfg.general.custom_theme = CustomThemeConfig::preset_dark_slate();
     }
     let log_handle = init_logging(&cfg.logging, smoke_test).ok();
+    if omvix_core::is_portable_mode() {
+        tracing::info!(
+            config = %cfg_path.display(),
+            logs = %cfg.logging.resolved_dir().display(),
+            "Portable mode active (portable.flag detected)"
+        );
+    }
     #[cfg(windows)]
     if !smoke_test {
         install_fan_safety_panic_hook(log_handle.clone());
