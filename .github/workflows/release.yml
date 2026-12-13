@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -148,30 +149,131 @@ jobs:
           }
           Write-Host "Smoke test exit=$($proc.ExitCode), CLI=$cliVer"
 
-      - name: Stage release assets & SHA256SUMS.txt
+      - name: Detect code signing configuration
+        id: signing_cfg
+        shell: pwsh
+        env:
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ secrets.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          AZURE_TRUSTED_SIGNING_CERT_PROFILE: ${{ secrets.AZURE_TRUSTED_SIGNING_CERT_PROFILE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+          $setupName = "OmvixHub-v$ver-Setup.exe"
+
+          $missingAzure = @(
+            $env:AZURE_CLIENT_ID,
+            $env:AZURE_TENANT_ID,
+            $env:AZURE_SUBSCRIPTION_ID,
+            $env:AZURE_TRUSTED_SIGNING_ENDPOINT,
+            $env:AZURE_TRUSTED_SIGNING_ACCOUNT,
+            $env:AZURE_TRUSTED_SIGNING_CERT_PROFILE
+          ) | Where-Object { [string]::IsNullOrWhiteSpace($_) }
+
+          $missingSignPath = @(
+            $env:SIGNPATH_ORGANIZATION_ID,
+            $env:SIGNPATH_PROJECT_SLUG,
+            $env:SIGNPATH_SIGNING_POLICY_SLUG,
+            $env:SIGNPATH_API_TOKEN
+          ) | Where-Object { [string]::IsNullOrWhiteSpace($_) }
+
+          if ($missingAzure.Count -eq 0) {
+            $provider = 'azure'
+          } elseif ($missingSignPath.Count -eq 0) {
+            $provider = 'signpath'
+          } else {
+            $provider = 'none'
+            Write-Host '::warning::Code signing secrets (SignPath.io / Azure Trusted Signing) are not configured; continuing with unsigned SHA-256 verified release artifacts.'
+          }
+
+          "provider=$provider" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_name=$setupName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Signing provider: $provider | Version: $ver"
+
+      - name: Stage unsigned release binaries
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           if (Test-Path 'dist') {
             Remove-Item -Recurse -Force 'dist'
           }
-          New-Item -ItemType Directory -Path 'dist' | Out-Null
-          New-Item -ItemType Directory -Path 'dist\zip-stage' | Out-Null
+          New-Item -ItemType Directory -Path 'dist\bin-stage' | Out-Null
+          New-Item -ItemType Directory -Path 'dist\setup-stage' | Out-Null
 
-          $ver = $env:GITHUB_REF_NAME.TrimStart('v')
-          $setupName = "OmvixHub-v$ver-Setup.exe"
+          Copy-Item 'target\release\omvix-hub.exe' 'dist\bin-stage\omvix-hub.exe'
+          Copy-Item 'target\release\omvix-cli.exe' 'dist\bin-stage\omvix-cli.exe'
 
-          Copy-Item 'target\release\omvix-hub.exe' 'dist\omvix-hub.exe'
-          Copy-Item 'target\release\omvix-cli.exe' 'dist\omvix-cli.exe'
+      - name: Azure Login (OIDC for Artifact Signing)
+        if: steps.signing_cfg.outputs.provider == 'azure'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-          Copy-Item 'target\release\omvix-hub.exe' 'dist\zip-stage\omvix-hub.exe'
-          Copy-Item 'target\release\omvix-cli.exe' 'dist\zip-stage\omvix-cli.exe'
-          Copy-Item 'README.md' 'dist\zip-stage\README.md'
-          Copy-Item 'CHANGELOG.md' 'dist\zip-stage\CHANGELOG.md'
-          New-Item -ItemType File -Path 'dist\zip-stage\portable.flag' -Force | Out-Null
+      - name: Sign release binaries (Azure Artifact Signing)
+        if: steps.signing_cfg.outputs.provider == 'azure'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_TRUSTED_SIGNING_CERT_PROFILE }}
+          files-folder: ${{ github.workspace }}\dist\bin-stage
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
 
-          Compress-Archive -Path 'dist\zip-stage\*' -DestinationPath 'dist\omvix-hub-windows-x64.zip' -Force
-          Remove-Item -Recurse -Force 'dist\zip-stage'
+      - name: Upload unsigned binaries for SignPath
+        if: steps.signing_cfg.outputs.provider == 'signpath'
+        id: upload_unsigned_bins
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-binaries-${{ github.ref_name }}
+          path: dist/bin-stage/*.exe
+          retention-days: 1
+
+      - name: Sign release binaries (SignPath.io)
+        if: steps.signing_cfg.outputs.provider == 'signpath'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ secrets.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.upload_unsigned_bins.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist/signed-bins
+
+      - name: Apply SignPath signed binaries
+        if: steps.signing_cfg.outputs.provider == 'signpath'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($exe in @('omvix-hub.exe', 'omvix-cli.exe')) {
+            $match = Get-ChildItem -Path 'dist\signed-bins' -Recurse -Filter $exe | Select-Object -First 1
+            if (-not $match) {
+              throw "Signed binary '$exe' missing in dist\signed-bins"
+            }
+            Copy-Item $match.FullName (Join-Path 'dist\bin-stage' $exe) -Force
+          }
+
+      - name: Compile Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ steps.signing_cfg.outputs.version }}'
+          $setupName = '${{ steps.signing_cfg.outputs.setup_name }}'
 
           $iscc = @(
             "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
@@ -195,13 +297,86 @@ jobs:
             throw 'Inno Setup compiler (ISCC.exe) not found.'
           }
 
-          $absDist = (Resolve-Path 'dist').Path
-          & $iscc "/DAppVersion=$ver" "/DBinDir=$absDist" "/DOutputDir=$absDist" 'installer\omvix-hub.iss'
+          $absBin = (Resolve-Path 'dist\bin-stage').Path
+          $absSetupOut = (Resolve-Path 'dist\setup-stage').Path
+          & $iscc "/DAppVersion=$ver" "/DBinDir=$absBin" "/DOutputDir=$absSetupOut" 'installer\omvix-hub.iss'
           if ($LASTEXITCODE -ne 0) {
             throw "ISCC.exe failed with exit code $LASTEXITCODE"
           }
-          if (-not (Test-Path (Join-Path 'dist' $setupName))) {
+          if (-not (Test-Path (Join-Path $absSetupOut $setupName))) {
             throw "Expected installer $setupName was not generated"
+          }
+
+      - name: Sign installer (Azure Artifact Signing)
+        if: steps.signing_cfg.outputs.provider == 'azure'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_TRUSTED_SIGNING_CERT_PROFILE }}
+          files-folder: ${{ github.workspace }}\dist\setup-stage
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Upload unsigned installer for SignPath
+        if: steps.signing_cfg.outputs.provider == 'signpath'
+        id: upload_unsigned_setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installer-${{ github.ref_name }}
+          path: dist/setup-stage/*.exe
+          retention-days: 1
+
+      - name: Sign installer (SignPath.io)
+        if: steps.signing_cfg.outputs.provider == 'signpath'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ secrets.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.upload_unsigned_setup.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist/signed-setup
+
+      - name: Apply SignPath signed installer
+        if: steps.signing_cfg.outputs.provider == 'signpath'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setupName = '${{ steps.signing_cfg.outputs.setup_name }}'
+          $match = Get-ChildItem -Path 'dist\signed-setup' -Recurse -Filter $setupName | Select-Object -First 1
+          if (-not $match) {
+            throw "Signed installer '$setupName' missing in dist\signed-setup"
+          }
+          Copy-Item $match.FullName (Join-Path 'dist\setup-stage' $setupName) -Force
+
+      - name: Package final release assets & SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setupName = '${{ steps.signing_cfg.outputs.setup_name }}'
+
+          Copy-Item 'dist\bin-stage\omvix-hub.exe' 'dist\omvix-hub.exe' -Force
+          Copy-Item 'dist\bin-stage\omvix-cli.exe' 'dist\omvix-cli.exe' -Force
+          Copy-Item (Join-Path 'dist\setup-stage' $setupName) (Join-Path 'dist' $setupName) -Force
+
+          New-Item -ItemType Directory -Path 'dist\zip-stage' -Force | Out-Null
+          Copy-Item 'dist\omvix-hub.exe' 'dist\zip-stage\omvix-hub.exe'
+          Copy-Item 'dist\omvix-cli.exe' 'dist\zip-stage\omvix-cli.exe'
+          Copy-Item 'README.md' 'dist\zip-stage\README.md'
+          Copy-Item 'CHANGELOG.md' 'dist\zip-stage\CHANGELOG.md'
+          New-Item -ItemType File -Path 'dist\zip-stage\portable.flag' -Force | Out-Null
+
+          Compress-Archive -Path 'dist\zip-stage\*' -DestinationPath 'dist\omvix-hub-windows-x64.zip' -Force
+
+          foreach ($tempDir in @('dist\zip-stage', 'dist\bin-stage', 'dist\setup-stage', 'dist\signed-bins', 'dist\signed-setup')) {
+            if (Test-Path $tempDir) {
+              Remove-Item -Recurse -Force $tempDir
+            }
           }
 
           $lines = @(
@@ -219,6 +394,8 @@ jobs:
 
       - name: Prepare release notes
         shell: pwsh
+        env:
+          SIGNING_PROVIDER: ${{ steps.signing_cfg.outputs.provider }}
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:GITHUB_REF_NAME
@@ -232,6 +409,12 @@ jobs:
             $body = "Automated release build for Omvix Hub $tag."
           }
 
+          $sigNotice = if ($env:SIGNING_PROVIDER -and $env:SIGNING_PROVIDER -ne 'none') {
+            "> **İmza:** Bu sürüm **$($env:SIGNING_PROVIDER)** Authenticode kod imzalama sertifikası ile imzalanmıştır."
+          } else {
+            '> **Not:** Bu sürüm henüz Authenticode kod imzalama sertifikası olmadan yayınlanmıştır; Windows SmartScreen uyarısı gösterebilir ve yerleşik güncelleyici varsayılan güvenlik ayarında imzasız kurulumu engeller.'
+          }
+
           $checksums = (Get-Content -Raw -Path 'dist\SHA256SUMS.txt').Trim()
           $noteLines = @(
             $body,
@@ -243,7 +426,7 @@ jobs:
             $checksums,
             '```',
             '',
-            '> **Not:** Bu sürüm henüz Authenticode kod imzalama sertifikası olmadan yayınlanmıştır; Windows SmartScreen uyarısı gösterebilir ve yerleşik güncelleyici varsayılan güvenlik ayarında imzasız kurulumu engeller.'
+            $sigNotice
           )
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           [System.IO.File]::WriteAllText((Join-Path (Resolve-Path 'dist').Path 'release_notes.md'), ($noteLines -join "`n"), $utf8NoBom)
