@@ -54,6 +54,21 @@ jobs:
       - name: Run workspace unit and integration tests
         run: cargo test --workspace --locked
 
+      - name: Validate WinGet manifest templates
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoToml = Get-Content -Raw -Path 'Cargo.toml'
+          $m = [regex]::Match($cargoToml, '(?ms)^\[workspace\.package\]\s.*?^version\s*=\s*"([^"]+)"')
+          if (-not $m.Success) {
+            throw 'Could not parse [workspace.package].version from Cargo.toml'
+          }
+          $ver = $m.Groups[1].Value
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-winget-manifest.ps1 -Version $ver -ValidateOnly
+          if ($LASTEXITCODE -ne 0) {
+            throw "WinGet manifest validation failed with exit code $LASTEXITCODE"
+          }
+
   release-and-dll-audit:
     name: Release Build, MinGW DLL Audit & Clean Smoke Test
     runs-on: windows-latest

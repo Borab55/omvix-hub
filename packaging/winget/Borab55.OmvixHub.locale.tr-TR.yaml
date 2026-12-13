@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.6.0.schema.json
+PackageIdentifier: Borab55.OmvixHub
+PackageVersion: 0.8.1
+PackageLocale: tr-TR
+Publisher: Borab55
+PublisherUrl: https://github.com/Borab55
+PublisherSupportUrl: https://github.com/Borab55/omvix-hub/issues
+PackageName: Omvix Hub
+PackageUrl: https://github.com/Borab55/omvix-hub
+ShortDescription: HP Victus ve OMEN dizüstü bilgisayarlar için hafif, açık kaynaklı donanım kontrol merkezi.
+Description: |-
+  Omvix Hub, HP Victus ve OMEN dizüstü bilgisayarlar için Rust ile geliştirilmiş hafif ve telemetrisiz bir donanım kontrol merkezidir.
+  Performans modu, akustik yumuşatmalı çift CPU/GPU özel fan eğrileri, arka plan servisi destekli batarya şarj limiti, 4 bölgeli klavye RGB aydınlatması, ekran yenileme hızı kontrolü ve anti-cheat uyumlu ETW FPS & kaynak göstergesi sunar.
+ReleaseNotesUrl: https://github.com/Borab55/omvix-hub/releases/tag/v0.8.1
+ManifestType: locale
+ManifestVersion: 1.6.0

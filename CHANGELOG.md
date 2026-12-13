@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en.json/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Runtime Location & Mode Visibility (`omvix-core`, `omvix-windows`, `omvix-hub`):** Added `AppRuntimeMode` (`Installed`, `Portable`, `CustomLocation`), `current_exe_path` tracking in `InstalledCopyStatus`, and a dedicated **Runtime Location & Version** card in Settings with active version badge, mode badge, running binary path, and `Program Files` copy status.
+- **Portable Mode (`portable.flag`) (`omvix-core`, `omvix-windows`, `omvix-hub`):** When `portable.flag` exists next to `omvix-hub.exe`, routes `config.toml`, `crash_guard.json`, `battery_health_history.json`, and rotating logs to `<exe_dir>/data/` and `<exe_dir>/data/logs/`, skips `Program Files` copying & autostart repair, and reflects Portable status cleanly in Settings.
+- **Inno Setup Installer & Full Uninstaller Cleanup (`installer/omvix-hub.iss`, `omvix-windows`, `omvix-hub`, `.github/workflows/release.yml`):** Added Inno Setup script producing `OmvixHub-vX.Y.Z-Setup.exe` (safe stop/restart of running instances and `OmvixBatteryService`, optional no-UAC elevated autostart via `--register-autostart`), added `--uninstall-cleanup` / `--purge-user-data` CLI cleanup invoked by `unins000.exe` (preserving user data on silent uninstalls), streamlined Installed-mode UI guidance, packaged `portable.flag` inside `omvix-hub-windows-x64.zip`, and automated installer builds in CI & Release workflows.
+- **Code Signing Readiness (`docs/CODE_SIGNING.md`, `installer/omvix-hub.iss`, `.github/workflows/release.yml`):** Documented SignPath.io (OSS) and Azure Trusted Signing setup, added opt-in conditional Authenticode signing steps before checksum generation (with non-blocking unsigned warning fallback), and wired conditional `SignTool` directives in `omvix-hub.iss`.
+- **WinGet 1.6.0 Manifest Templates & Sync Script (`packaging/winget/`, `scripts/update-winget-manifest.ps1`, `.github/workflows/`):** Added `Borab55.OmvixHub` multi-manifest YAML files (`en-US` & `tr-TR`), automated version/URL/SHA-256 stamping & validation script, PR CI checks, and release artifact generation.
+
 ## [0.8.1] - 2026-12-12
 
 ### Added
