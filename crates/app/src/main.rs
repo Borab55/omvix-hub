@@ -768,6 +768,50 @@ fn main() {
         return;
     }
 
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--uninstall-cleanup") {
+        let purge_user_data = args.iter().any(|a| a == "--purge-user-data");
+        match omvix_windows::uninstall::run_uninstall_cleanup(
+            omvix_windows::uninstall::UninstallCleanupOptions { purge_user_data },
+        ) {
+            Ok(report) => {
+                println!(
+                    "Omvix Hub uninstall cleanup complete (service_removed={}, autostart_removed={}, program_data_removed={}, user_data_removed={}, deferred_reboot={})",
+                    report.service_removed,
+                    report.autostart_removed,
+                    report.program_data_removed,
+                    report.user_data_removed,
+                    report.deferred_reboot
+                );
+                for warn in &report.warnings {
+                    eprintln!("Warning: {warn}");
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("Omvix Hub uninstall cleanup failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--register-autostart") {
+        let res = std::env::current_exe()
+            .map_err(omvix_core::OmvixError::from)
+            .and_then(|exe| omvix_windows::autostart::register_installed_autostart_task(&exe));
+        match res {
+            Ok(()) => {
+                println!("Registered Omvix Hub elevated autostart task");
+                return;
+            }
+            Err(err) => {
+                eprintln!("Failed registering Omvix Hub autostart task: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let smoke_test = args.iter().any(|a| a == "--smoke-test");
     let cli_safe = args.iter().any(|a| a == "--safe");
     let shift_held = !smoke_test && is_shift_held_at_startup();

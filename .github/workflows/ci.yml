@@ -131,6 +131,52 @@ jobs:
           }
           Write-Host "Smoke test exit=$($proc.ExitCode), CLI=$cliVer"
 
+      - name: Compile Inno Setup installer (syntax and staging verification)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed installing Inno Setup via choco ($LASTEXITCODE)"
+            }
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw 'Inno Setup compiler (ISCC.exe) not found.'
+          }
+
+          $cargoToml = Get-Content -Raw 'Cargo.toml'
+          $m = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $m.Success) {
+            throw 'Could not parse workspace version from Cargo.toml'
+          }
+          $ver = $m.Groups[1].Value
+          $binDir = (Resolve-Path 'target\release').Path
+          $outDir = Join-Path $binDir 'ci-installer'
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          & $iscc "/DAppVersion=$ver" "/DBinDir=$binDir" "/DOutputDir=$outDir" 'installer\omvix-hub.iss'
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+          $setupPath = Join-Path $outDir "OmvixHub-v$ver-Setup.exe"
+          if (-not (Test-Path $setupPath)) {
+            throw "Expected CI installer output missing: $setupPath"
+          }
+          Write-Host "Built CI installer verification binary: $setupPath"
+
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
