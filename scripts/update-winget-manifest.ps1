@@ -49,7 +49,7 @@ function Set-YamlField {
     param(
         [string]$Text,
         [string]$Pattern,
-        [string]$Replacement,
+        [string]$Value,
         [string]$FileName,
         [string]$FieldName
     )
@@ -57,8 +57,10 @@ function Set-YamlField {
     if (-not $rx.IsMatch($Text)) {
         throw "Failed updating ${FileName}: expected field matching '$FieldName' was not found."
     }
-    $safeReplacement = $Replacement.Replace('$', '$$')
-    return $rx.Replace($Text, $safeReplacement)
+    return $rx.Replace($Text, [System.Text.RegularExpressions.MatchEvaluator]{
+        param($m)
+        $m.Groups[1].Value + $Value
+    })
 }
 
 if (-not $ValidateOnly) {
@@ -98,16 +100,16 @@ if (-not $ValidateOnly) {
         }
         $content = Get-Content -Raw -LiteralPath $srcFile -Encoding UTF8
         $content = $content -replace "`r`n", "`n"
-        $content = Set-YamlField -Text $content -Pattern '(?m)^PackageVersion:\s*.+$' -Replacement "PackageVersion: $cleanVersion" -FileName $fileName -FieldName 'PackageVersion'
+        $content = Set-YamlField -Text $content -Pattern '(?m)^(PackageVersion:\s*).+$' -Value $cleanVersion -FileName $fileName -FieldName 'PackageVersion'
 
         if ($fileName -eq 'Borab55.OmvixHub.installer.yaml') {
-            $content = Set-YamlField -Text $content -Pattern '(?m)^ReleaseDate:\s*.+$' -Replacement "ReleaseDate: $ReleaseDate" -FileName $fileName -FieldName 'ReleaseDate'
-            $content = Set-YamlField -Text $content -Pattern '(?m)^(\s*InstallerUrl:\s*).+$' -Replacement "`${1}$expectedUrl" -FileName $fileName -FieldName 'InstallerUrl'
-            $content = Set-YamlField -Text $content -Pattern '(?m)^(\s*InstallerSha256:\s*).+$' -Replacement "`${1}$normalizedHash" -FileName $fileName -FieldName 'InstallerSha256'
+            $content = Set-YamlField -Text $content -Pattern '(?m)^(ReleaseDate:\s*).+$' -Value $ReleaseDate -FileName $fileName -FieldName 'ReleaseDate'
+            $content = Set-YamlField -Text $content -Pattern '(?m)^(\s*InstallerUrl:\s*).+$' -Value $expectedUrl -FileName $fileName -FieldName 'InstallerUrl'
+            $content = Set-YamlField -Text $content -Pattern '(?m)^(\s*InstallerSha256:\s*).+$' -Value $normalizedHash -FileName $fileName -FieldName 'InstallerSha256'
         }
 
         if ($fileName -like '*.locale.*.yaml') {
-            $content = Set-YamlField -Text $content -Pattern '(?m)^ReleaseNotesUrl:\s*.+$' -Replacement "ReleaseNotesUrl: $expectedNotesUrl" -FileName $fileName -FieldName 'ReleaseNotesUrl'
+            $content = Set-YamlField -Text $content -Pattern '(?m)^(ReleaseNotesUrl:\s*).+$' -Value $expectedNotesUrl -FileName $fileName -FieldName 'ReleaseNotesUrl'
         }
 
         $renderedManifests[$fileName] = $content
