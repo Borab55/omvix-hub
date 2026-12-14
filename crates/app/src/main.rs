@@ -51,7 +51,7 @@ enum AppSignal {
     QuitRequested,
 }
 
-fn perf_mode_label(i18n: &I18n, mode: PerformanceMode) -> String {
+fn perf_mode_label(i18n: &I18n, mode: PerformanceMode) -> &str {
     match mode {
         PerformanceMode::Quiet => i18n.t("thermal.mode_quiet"),
         PerformanceMode::Balanced => i18n.t("thermal.mode_balanced"),
@@ -59,7 +59,7 @@ fn perf_mode_label(i18n: &I18n, mode: PerformanceMode) -> String {
     }
 }
 
-fn fan_mode_label(i18n: &I18n, mode: omvix_core::FanMode) -> String {
+fn fan_mode_label(i18n: &I18n, mode: omvix_core::FanMode) -> &str {
     match mode {
         omvix_core::FanMode::Auto => i18n.t("fan.mode_auto"),
         omvix_core::FanMode::Max => i18n.t("fan.mode_max"),
@@ -1887,7 +1887,7 @@ impl OmvixApp {
                     let sub = if enabled {
                         format!("{stop_pct}%")
                     } else {
-                        self.i18n.t("battery.preset_full")
+                        self.i18n.t("battery.preset_full").to_string()
                     };
                     self.pending_osd = Some(PendingOsd::Battery(sub, Instant::now()));
                     self.send_cmd(WorkerCommand::ApplyBatteryConfig(next_bat));
@@ -2100,8 +2100,8 @@ impl OmvixApp {
                             && self.cfg.thermal_fan.performance_mode == mode =>
                     {
                         show_mode_change_osd(
-                            &self.i18n.t("osd.perf_mode_title"),
-                            &perf_mode_label(&self.i18n, mode),
+                            self.i18n.t("osd.perf_mode_title"),
+                            perf_mode_label(&self.i18n, mode),
                             mode,
                         );
                     }
@@ -2110,8 +2110,8 @@ impl OmvixApp {
                             && self.cfg.thermal_fan.fan_mode == mode =>
                     {
                         show_mode_change_osd(
-                            &self.i18n.t("osd.fan_mode_title"),
-                            &fan_mode_label(&self.i18n, mode),
+                            self.i18n.t("osd.fan_mode_title"),
+                            fan_mode_label(&self.i18n, mode),
                             self.cfg.thermal_fan.performance_mode,
                         );
                     }
@@ -2119,7 +2119,7 @@ impl OmvixApp {
                         if ts.elapsed() <= Duration::from_secs(3) && !tick.has_error_toast =>
                     {
                         show_mode_change_osd(
-                            &self.i18n.t("osd.battery_profile_title"),
+                            self.i18n.t("osd.battery_profile_title"),
                             &sub,
                             self.cfg.thermal_fan.performance_mode,
                         );
@@ -2596,7 +2596,7 @@ impl eframe::App for OmvixApp {
                                         ] {
                                             if theme::pill_button(
                                                 ui,
-                                                &self.i18n.t(key),
+                                                self.i18n.t(key),
                                                 self.monitor_tab == sub,
                                                 &current_theme,
                                             )
@@ -2614,7 +2614,7 @@ impl eframe::App for OmvixApp {
                                         ] {
                                             if theme::pill_button(
                                                 ui,
-                                                &self.i18n.t(key),
+                                                self.i18n.t(key),
                                                 self.fans_power_tab == sub,
                                                 &current_theme,
                                             )
@@ -2649,7 +2649,7 @@ impl eframe::App for OmvixApp {
                                         ] {
                                             if theme::pill_button(
                                                 ui,
-                                                &self.i18n.t(key),
+                                                self.i18n.t(key),
                                                 self.extra_tab == sub,
                                                 &current_theme,
                                             )
@@ -2666,7 +2666,7 @@ impl eframe::App for OmvixApp {
                                     |ui| {
                                         if theme::pill_button(
                                             ui,
-                                            &self.i18n.t("drawer.collapse"),
+                                            self.i18n.t("drawer.collapse"),
                                             false,
                                             &current_theme,
                                         )

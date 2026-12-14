@@ -99,7 +99,7 @@ pub fn render(
                 };
                 status_badge(
                     ui,
-                    &i18n.t(off_badge_key),
+                    i18n.t(off_badge_key),
                     if cfg.battery.enabled && cfg.battery.hold_when_shutdown {
                         warn_c
                     } else {
@@ -193,8 +193,8 @@ pub fn render(
                 ui,
                 &st.battery_health_history,
                 t,
-                &i18n.t("battery.health"),
-                &i18n.t("battery.wear_level"),
+                i18n.t("battery.health"),
+                i18n.t("battery.wear_level"),
             );
             ui.add_space(4.0);
             ui.collapsing(i18n.t("battery.health_history_table"), |ui| {
@@ -246,7 +246,7 @@ pub fn render(
                 };
                 let selected = is_profile_active(cfg, &preset);
                 col.vertical(|ui| {
-                    if pill_button(ui, &i18n.t(title_key), selected, t).clicked() {
+                    if pill_button(ui, i18n.t(title_key), selected, t).clicked() {
                         let mut next_bat = cfg.battery.clone();
                         next_bat.clear_travel_charge();
                         apply_battery_profile_to(&mut next_bat, &preset);
@@ -291,7 +291,7 @@ pub fn render(
                         &label,
                         is_active,
                         Some(&tip),
-                        &del_tip,
+                        del_tip,
                         t,
                     ) {
                         SavedChipAction::Apply => apply_profile = Some(prof.clone()),
@@ -344,7 +344,7 @@ pub fn render(
                 (BatteryChargeMode::Hold, "battery.mode_hold"),
                 (BatteryChargeMode::Auto, "battery.mode_auto"),
             ] {
-                if pill_button(ui, &i18n.t(key), draft.mode == m, t).clicked() {
+                if pill_button(ui, i18n.t(key), draft.mode == m, t).clicked() {
                     draft.mode = m;
                 }
             }
@@ -389,9 +389,9 @@ pub fn render(
         let mut next_enabled = cfg.battery.enabled;
         if section_toggle_button(
             ui,
-            &i18n.t("battery.charge_limit"),
+            i18n.t("battery.charge_limit"),
             &mut next_enabled,
-            &i18n.t("common.enabled"),
+            i18n.t("common.enabled"),
             t,
         )
         .changed()
@@ -415,7 +415,7 @@ pub fn render(
                 (BatteryChargeMode::Hold, "battery.mode_hold"),
                 (BatteryChargeMode::Auto, "battery.mode_auto"),
             ] {
-                if pill_button(ui, &i18n.t(key), cfg.battery.mode == m, t).clicked() {
+                if pill_button(ui, i18n.t(key), cfg.battery.mode == m, t).clicked() {
                     let mut next_bat = cfg.battery.clone();
                     next_bat.mode = m;
                     next_bat.enabled = m != BatteryChargeMode::Auto;
@@ -460,9 +460,9 @@ pub fn render(
         ui.add_space(6.0);
         if feature_toggle_button(
             ui,
-            &i18n.t("battery.hold_when_shutdown"),
+            i18n.t("battery.hold_when_shutdown"),
             &mut cfg.battery.hold_when_shutdown,
-            &i18n.t("common.enabled"),
+            i18n.t("common.enabled"),
             t,
         )
         .changed()
@@ -479,7 +479,7 @@ pub fn render(
             let travel_btn_label = if travel_active {
                 format!("✓ {}", i18n.t("battery.one_time_full_charge"))
             } else {
-                i18n.t("battery.one_time_full_charge")
+                i18n.t("battery.one_time_full_charge").to_string()
             };
             if pill_button(ui, &travel_btn_label, travel_active, t).clicked() {
                 let mut next_bat = cfg.battery.clone();
@@ -529,7 +529,7 @@ pub fn render(
 
         ui.horizontal_wrapped(|ui| {
             section_title(ui, i18n.t("battery.service_title"), t);
-            status_badge(ui, &state_text, state_color);
+            status_badge(ui, state_text, state_color);
         });
         ui.add_space(4.0);
         ui.weak(i18n.t("battery.service_desc"));
@@ -620,7 +620,7 @@ pub fn render(
                 st.installed_copy_status.runtime_mode == omvix_core::AppRuntimeMode::Installed;
             if !installed {
                 ui.horizontal_wrapped(|ui| {
-                    if pill_button(ui, &i18n.t("battery.service_install"), true, t).clicked() {
+                    if pill_button(ui, i18n.t("battery.service_install"), true, t).clicked() {
                         draft.confirm_uninstall_service = false;
                         on_save();
                         on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
@@ -640,7 +640,7 @@ pub fn render(
                 });
             } else {
                 ui.horizontal_wrapped(|ui| {
-                    if pill_button(ui, &i18n.t("battery.service_update_sync"), false, t).clicked() {
+                    if pill_button(ui, i18n.t("battery.service_update_sync"), false, t).clicked() {
                         draft.confirm_uninstall_service = false;
                         on_save();
                         on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));

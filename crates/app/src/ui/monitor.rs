@@ -23,7 +23,7 @@ pub fn render(
 
     if st.thermal_guard_active {
         card_frame(t).show(ui, |ui| {
-            status_badge(ui, &i18n.t("monitor.thermal_guard_active"), status_err(t));
+            status_badge(ui, i18n.t("monitor.thermal_guard_active"), status_err(t));
         });
         ui.add_space(6.0);
     }
@@ -138,8 +138,7 @@ pub fn render(
                 ui.horizontal_wrapped(|ui| {
                     if st.pawnio_installing {
                         ui.weak(i18n.t("monitor.installing_pawnio"));
-                    } else if pill_button(ui, &i18n.t("monitor.install_pawnio"), true, t).clicked()
-                    {
+                    } else if pill_button(ui, i18n.t("monitor.install_pawnio"), true, t).clicked() {
                         on_cmd(WorkerCommand::InstallPawnIo);
                     }
                 });
@@ -152,7 +151,7 @@ pub fn render(
             ui.horizontal_wrapped(|ui| {
                 section_title(ui, i18n.t("dashboard.gpu"), t);
                 if st.telemetry.gpu_sleeping {
-                    status_badge(ui, &i18n.t("monitor.gpu_sleeping_badge"), sleep_color)
+                    status_badge(ui, i18n.t("monitor.gpu_sleeping_badge"), sleep_color)
                         .on_hover_text(i18n.t("monitor.gpu_sleeping_tooltip"));
                 } else {
                     if let Some(pstate) = &st.telemetry.gpu_pstate {
@@ -177,7 +176,7 @@ pub fn render(
                         None if st.telemetry.gpu_name.is_some() => {
                             status_badge(
                                 ui,
-                                &i18n.t("monitor.no_throttle"),
+                                i18n.t("monitor.no_throttle"),
                                 crate::theme::status_ok(t),
                             )
                             .on_hover_text(i18n.t("monitor.no_throttle_tooltip"));
@@ -373,7 +372,7 @@ pub fn render(
                     fill_alpha: 30,
                 },
                 ChartSeries {
-                    name: &i18n.t("cockpit.chassis_short"),
+                    name: i18n.t("cockpit.chassis_short"),
                     color: Color32::from_rgb(160, 165, 175),
                     unit: "°C",
                     points: &chassis_pts,

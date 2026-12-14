@@ -17,7 +17,7 @@ pub struct OverlayDraftState {
     pub capture_error: Option<String>,
 }
 
-fn position_label(i18n: &I18n, pos: OverlayPosition) -> String {
+fn position_label(i18n: &I18n, pos: OverlayPosition) -> &str {
     match pos {
         OverlayPosition::TopLeft => i18n.t("overlay.pos_top_left"),
         OverlayPosition::TopCenter => i18n.t("overlay.pos_top_center"),
@@ -55,9 +55,9 @@ pub fn render(
         ui.horizontal_wrapped(|ui| {
             if section_toggle_button(
                 ui,
-                &i18n.t("overlay.enable"),
+                i18n.t("overlay.enable"),
                 &mut cfg.overlay.enabled,
-                &i18n.t("common.enabled"),
+                i18n.t("common.enabled"),
                 t,
             )
             .changed()
@@ -68,7 +68,7 @@ pub fn render(
 
             let (badge_text, badge_color) = if !cfg.overlay.enabled {
                 (
-                    i18n.t("overlay.status_inactive"),
+                    i18n.t("overlay.status_inactive").to_string(),
                     ui.visuals().weak_text_color(),
                 )
             } else {
@@ -78,12 +78,21 @@ pub fn render(
                             .replace("{fps}", &format!("{:.0}", state.fps.fps.unwrap_or(0.0))),
                         ok_c,
                     ),
-                    FpsSource::RequiresAdmin => (i18n.t("overlay.status_admin"), warn_c),
-                    FpsSource::Unavailable => (i18n.t("overlay.status_unavailable"), err_c),
+                    FpsSource::RequiresAdmin => {
+                        (i18n.t("overlay.status_admin").to_string(), warn_c)
+                    }
+                    FpsSource::Unavailable => {
+                        (i18n.t("overlay.status_unavailable").to_string(), err_c)
+                    }
                     FpsSource::EtwWaiting | FpsSource::Inactive => {
-                        (i18n.t("overlay.status_waiting"), accent)
+                        (i18n.t("overlay.status_waiting").to_string(), accent)
                     }
                 }
+            };
+            let badge_text = if !cfg.overlay.enabled {
+                std::borrow::Cow::Borrowed(i18n.t("overlay.status_inactive"))
+            } else {
+                std::borrow::Cow::Owned(badge_text)
             };
             status_badge(ui, &badge_text, badge_color);
         });
@@ -107,7 +116,7 @@ pub fn render(
                     (i18n.t("common.status_error"), err_c)
                 }
             };
-            status_badge(ui, &badge_text, badge_color);
+            status_badge(ui, badge_text, badge_color);
             if let HotkeyBindStatus::Bound(combo) = bind_status {
                 ui.weak(combo);
             }
@@ -126,7 +135,8 @@ pub fn render(
                     on_rebind_hotkeys();
                 }
                 ShortcutCaptureResult::RejectedNeedsModifier(_) => {
-                    draft.capture_error = Some(i18n.t("hotkeys.modifier_required_hint"));
+                    draft.capture_error =
+                        Some(i18n.t("hotkeys.modifier_required_hint").to_string());
                 }
                 ShortcutCaptureResult::Cancelled => {
                     draft.capturing_shortcut = false;
@@ -141,9 +151,12 @@ pub fn render(
 
         ui.horizontal_wrapped(|ui| {
             let display_text = if draft.capturing_shortcut {
-                live_preview.unwrap_or_else(|| i18n.t("hotkeys.recording_prompt"))
+                live_preview
+                    .as_deref()
+                    .unwrap_or_else(|| i18n.t("hotkeys.recording_prompt"))
+                    .to_string()
             } else if cfg.overlay.toggle_shortcut.trim().is_empty() {
-                i18n.t("hotkeys.not_set")
+                i18n.t("hotkeys.not_set").to_string()
             } else {
                 cfg.overlay.toggle_shortcut.trim().to_string()
             };
@@ -190,7 +203,7 @@ pub fn render(
             } else {
                 i18n.t("hotkeys.record_btn")
             };
-            if pill_button(ui, &record_label, draft.capturing_shortcut, t).clicked() {
+            if pill_button(ui, record_label, draft.capturing_shortcut, t).clicked() {
                 draft.capturing_shortcut = !draft.capturing_shortcut;
                 draft.capture_error = None;
             }
@@ -208,9 +221,9 @@ pub fn render(
             #[cfg(windows)]
             if !cfg.overlay.toggle_shortcut.trim().is_empty() {
                 if parse_shortcut(&cfg.overlay.toggle_shortcut).is_ok() {
-                    status_badge(ui, &i18n.t("common.status_ok"), ok_c);
+                    status_badge(ui, i18n.t("common.status_ok"), ok_c);
                 } else {
-                    status_badge(ui, &i18n.t("common.status_error"), err_c);
+                    status_badge(ui, i18n.t("common.status_error"), err_c);
                 }
             }
         });
@@ -273,7 +286,7 @@ pub fn render(
                 for pos in row {
                     if pill_button(
                         ui,
-                        &position_label(i18n, pos),
+                        position_label(i18n, pos),
                         cfg.overlay.position == pos,
                         t,
                     )
@@ -324,7 +337,7 @@ pub fn render(
                 (OverlayLayout::CompactVertical, "overlay.layout_vertical"),
                 (OverlayLayout::HorizontalBar, "overlay.layout_horizontal"),
             ] {
-                if pill_button(ui, &i18n.t(key), cfg.overlay.layout == layout, t).clicked()
+                if pill_button(ui, i18n.t(key), cfg.overlay.layout == layout, t).clicked()
                     && cfg.overlay.layout != layout
                 {
                     cfg.overlay.layout = layout;

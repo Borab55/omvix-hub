@@ -10,15 +10,32 @@ use std::path::{Path, PathBuf};
 const MAX_MAIN_LOG_BYTES: usize = 512 * 1024;
 const MAX_ROTATED_LOG_FILES: usize = 2;
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            c = if (c & 1) != 0 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
+            bit += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
 /// Computes standard IEEE 802.3 CRC-32 (`0xEDB88320` reflected polynomial).
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
     !crc
 }
@@ -58,12 +75,37 @@ impl ZipArchiveBuilder {
     }
 
     pub fn add_file(&mut self, name: &str, data: &[u8]) {
-        let normalized = name
-            .replace('\\', "/")
-            .trim_start_matches('/')
-            .trim()
-            .to_string();
-        if normalized.is_empty() {
+        let raw_trimmed = name.trim();
+        if raw_trimmed.is_empty()
+            || raw_trimmed.contains(':')
+            || raw_trimmed.chars().any(|c| c.is_control())
+        {
+            return;
+        }
+        let slash_normalized = raw_trimmed.replace('\\', "/");
+        let mut clean_segments = Vec::new();
+        for seg in slash_normalized.split('/') {
+            let seg_trimmed = seg.trim();
+            if seg_trimmed.is_empty() || seg_trimmed == "." || seg_trimmed == ".." {
+                if seg_trimmed == ".." || seg_trimmed == "." {
+                    return;
+                }
+                continue;
+            }
+            clean_segments.push(seg_trimmed);
+        }
+        if clean_segments.is_empty() {
+            return;
+        }
+        let normalized = clean_segments.join("/");
+        if self
+            .entries
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case(&normalized))
+        {
+            return;
+        }
+        if self.entries.len() >= u16::MAX as usize {
             return;
         }
         let name_bytes = normalized.as_bytes();
@@ -76,6 +118,25 @@ impl ZipArchiveBuilder {
         let Ok(local_offset) = u32::try_from(self.buf.len()) else {
             return;
         };
+        let entry_record_bytes = 30usize
+            .saturating_add(name_bytes.len())
+            .saturating_add(data.len());
+        let central_bytes: usize = self
+            .entries
+            .iter()
+            .map(|e| 46usize.saturating_add(e.name.len()))
+            .sum::<usize>()
+            .saturating_add(46usize.saturating_add(name_bytes.len()))
+            .saturating_add(22);
+        if self
+            .buf
+            .len()
+            .checked_add(entry_record_bytes)
+            .and_then(|n| n.checked_add(central_bytes))
+            .is_none_or(|total| total > u32::MAX as usize)
+        {
+            return;
+        }
 
         let crc = crc32(data);
         let (dos_time, dos_date) = current_dos_datetime();
@@ -166,80 +227,130 @@ pub fn sanitize_config_for_support(cfg: &AppConfig) -> AppConfig {
     clean
 }
 
-/// Replaces Windows user profile segments (`X:\Users\<name>`, `X:\\Users\\<name>`, or `X:/Users/<name>`)
-/// with `<USER>` to prevent leaking local account names in logs, TOML configs, and JSON diagnostics.
+/// Replaces user profile path segments (`X:\Users\<name>`, `/home/<name>`, `/Users/<name>`,
+/// including JSON/escaped variants) with `<USER>` to avoid leaking local account names.
 pub fn redact_user_paths(input: &str) -> String {
     let bytes = input.as_bytes();
-    if bytes.len() < 9 {
+    if bytes.len() < 7 {
         return input.to_string();
     }
     let mut out = String::with_capacity(input.len());
     let mut idx = 0usize;
 
-    while idx < bytes.len() {
-        if idx + 2 < bytes.len() && bytes[idx].is_ascii_alphabetic() && bytes[idx + 1] == b':' {
-            let sep1_len = if bytes[idx + 2] == b'\\' {
-                if idx + 3 < bytes.len() && bytes[idx + 3] == b'\\' {
-                    2
-                } else {
-                    1
-                }
-            } else if bytes[idx + 2] == b'/' {
-                1
+    let match_sep = |b: &[u8], pos: usize| -> usize {
+        if pos >= b.len() {
+            return 0;
+        }
+        if b[pos] == b'\\' {
+            let mut count = 1;
+            while pos + count < b.len() && count < 4 && b[pos + count] == b'\\' {
+                count += 1;
+            }
+            if matches!(count, 1 | 2 | 4) {
+                count
             } else {
                 0
-            };
+            }
+        } else if b[pos] == b'\\' && pos + 1 < b.len() && b[pos + 1] == b'/' {
+            2
+        } else if b[pos] == b'/' {
+            1
+        } else {
+            0
+        }
+    };
 
+    let consume_user_segment = |rest: &str| -> usize {
+        let mut stop_at_space = rest.len();
+        for (pos, ch) in rest.char_indices() {
+            if ch == '\\' || ch == '/' {
+                return pos;
+            }
+            if matches!(
+                ch,
+                '"' | '\'' | ',' | ';' | ')' | ']' | '>' | '\r' | '\n' | '\t'
+            ) {
+                return pos.min(stop_at_space);
+            }
+            if ch == ' ' && stop_at_space == rest.len() {
+                stop_at_space = pos;
+            }
+        }
+        stop_at_space
+    };
+
+    while idx < bytes.len() {
+        // Windows: X:\Users\<user> / X:\\Users\\<user> / X:/Users/<user> / X:\/Users\/<user>
+        if idx + 2 < bytes.len() && bytes[idx].is_ascii_alphabetic() && bytes[idx + 1] == b':' {
+            let sep1_len =
+                if idx + 3 < bytes.len() && bytes[idx + 2] == b'\\' && bytes[idx + 3] == b'/' {
+                    2
+                } else {
+                    match_sep(bytes, idx + 2)
+                };
             let users_start = idx + 2 + sep1_len;
             if sep1_len > 0
                 && users_start + 5 < bytes.len()
                 && bytes[users_start..users_start + 5].eq_ignore_ascii_case(b"users")
             {
                 let sep2_start = users_start + 5;
-                let sep2_len = if bytes[sep2_start] == b'\\' {
-                    if sep2_start + 1 < bytes.len() && bytes[sep2_start + 1] == b'\\' {
-                        2
-                    } else {
-                        1
-                    }
-                } else if bytes[sep2_start] == b'/' {
-                    1
+                let sep2_len = if sep2_start + 1 < bytes.len()
+                    && bytes[sep2_start] == b'\\'
+                    && bytes[sep2_start + 1] == b'/'
+                {
+                    2
                 } else {
-                    0
+                    match_sep(bytes, sep2_start)
                 };
-
                 if sep2_len > 0 {
                     let prefix_end = sep2_start + sep2_len;
                     out.push_str(&input[idx..prefix_end]);
                     idx = prefix_end;
-                    let rest = &input[idx..];
-                    let seg_len = rest
-                        .char_indices()
-                        .find(|&(_, ch)| {
-                            matches!(
-                                ch,
-                                '\\' | '/'
-                                    | '"'
-                                    | '\''
-                                    | ','
-                                    | ';'
-                                    | ')'
-                                    | ']'
-                                    | '>'
-                                    | '\r'
-                                    | '\n'
-                                    | '\t'
-                                    | ' '
-                            )
-                        })
-                        .map(|(pos, _)| pos)
-                        .unwrap_or(rest.len());
+                    let seg_len = consume_user_segment(&input[idx..]);
                     if seg_len > 0 {
                         out.push_str("<USER>");
                         idx += seg_len;
                     }
                     continue;
                 }
+            }
+        }
+
+        // POSIX / macOS: /home/<user> or /Users/<user>
+        let prev_boundary = idx == 0
+            || matches!(
+                bytes[idx - 1],
+                b' ' | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | b'"'
+                    | b'\''
+                    | b'='
+                    | b'('
+                    | b'['
+                    | b'<'
+                    | b','
+                    | b';'
+            );
+        if prev_boundary && bytes[idx] == b'/' {
+            let rest_bytes = &bytes[idx..];
+            let matched_root_len =
+                if rest_bytes.len() > 6 && rest_bytes[1..6].eq_ignore_ascii_case(b"home/") {
+                    Some(6)
+                } else if rest_bytes.len() > 7 && rest_bytes[1..7].eq_ignore_ascii_case(b"users/") {
+                    Some(7)
+                } else {
+                    None
+                };
+            if let Some(root_len) = matched_root_len {
+                out.push_str(&input[idx..idx + root_len]);
+                idx += root_len;
+                let seg_len = consume_user_segment(&input[idx..]);
+                if seg_len > 0 {
+                    out.push_str("<USER>");
+                    idx += seg_len;
+                }
+                continue;
             }
         }
 
@@ -251,17 +362,26 @@ pub fn redact_user_paths(input: &str) -> String {
     out
 }
 
-/// Reads up to the last `max_bytes` of a UTF-8 file cleanly aligned to character and line boundaries.
+/// Reads up to the last `max_bytes` of a regular non-symlink UTF-8 file cleanly aligned to character and line boundaries.
 pub fn read_tail_utf8(path: &Path, max_bytes: usize) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len() as usize;
-    let truncated = len > max_bytes;
-    let offset = len.saturating_sub(max_bytes);
-    if offset > 0 {
-        file.seek(SeekFrom::Start(offset as u64)).ok()?;
+    if crate::is_path_reparse_or_symlink(path) || crate::has_reparse_or_symlink_ancestor(path) {
+        return None;
     }
-    let mut raw = Vec::with_capacity(len.saturating_sub(offset));
-    file.read_to_end(&mut raw).ok()?;
+    let mut file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let max_u64 = max_bytes as u64;
+    let truncated = len > max_u64;
+    let offset = len.saturating_sub(max_u64);
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+    }
+    let to_read = usize::try_from(len.saturating_sub(offset).min(max_u64)).unwrap_or(max_bytes);
+    let mut raw = Vec::with_capacity(to_read);
+    file.by_ref().take(max_u64).read_to_end(&mut raw).ok()?;
 
     let mut start = 0usize;
     if truncated {
@@ -554,5 +674,35 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_builder_rejects_traversal_and_redaction_handles_spaces_and_posix() {
+        let mut zip = ZipArchiveBuilder::new();
+        zip.add_file(" ../evil.txt", b"no");
+        zip.add_file("sub/../evil2.txt", b"no");
+        zip.add_file(r"C:\Windows\win.ini", b"no");
+        zip.add_file("safe/file.txt", b"yes");
+        zip.add_file("SAFE/file.txt", b"dup");
+        assert_eq!(zip.entry_count(), 1);
+
+        let redacted_win_space =
+            redact_user_paths(r"C:\Users\John Doe\AppData\Roaming\OmvixHub\config.toml");
+        assert_eq!(
+            redacted_win_space,
+            r"C:\Users\<USER>\AppData\Roaming\OmvixHub\config.toml"
+        );
+        assert_eq!(
+            redact_user_paths(r"C:\\\\Users\\\\alice\\\\file.txt"),
+            r"C:\\\\Users\\\\<USER>\\\\file.txt"
+        );
+        assert_eq!(
+            redact_user_paths("/home/borab/projects/omvix"),
+            "/home/<USER>/projects/omvix"
+        );
+        assert_eq!(
+            redact_user_paths("/Users/Alice/Library/Logs/omvix.log"),
+            "/Users/<USER>/Library/Logs/omvix.log"
+        );
     }
 }

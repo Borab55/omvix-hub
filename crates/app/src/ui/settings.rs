@@ -105,9 +105,9 @@ pub fn render(
         ui.horizontal_wrapped(|ui| {
             if feature_toggle_button(
                 ui,
-                &i18n.t("common.minimize_to_tray_on_close"),
+                i18n.t("common.minimize_to_tray_on_close"),
                 &mut cfg.general.minimize_to_tray_on_close,
-                &i18n.t("common.enabled"),
+                i18n.t("common.enabled"),
                 &theme_snapshot,
             )
             .changed()
@@ -116,9 +116,9 @@ pub fn render(
             }
             if feature_toggle_button(
                 ui,
-                &i18n.t("settings.dock_bottom_right"),
+                i18n.t("settings.dock_bottom_right"),
                 &mut cfg.general.dock_bottom_right,
-                &i18n.t("common.enabled"),
+                i18n.t("common.enabled"),
                 &theme_snapshot,
             )
             .changed()
@@ -128,9 +128,9 @@ pub fn render(
             }
             if feature_toggle_button(
                 ui,
-                &i18n.t("settings.hide_on_focus_loss"),
+                i18n.t("settings.hide_on_focus_loss"),
                 &mut cfg.general.hide_on_focus_loss,
-                &i18n.t("common.enabled"),
+                i18n.t("common.enabled"),
                 &theme_snapshot,
             )
             .changed()
@@ -139,9 +139,9 @@ pub fn render(
             }
             if feature_toggle_button(
                 ui,
-                &i18n.t("settings.start_minimized"),
+                i18n.t("settings.start_minimized"),
                 &mut cfg.general.start_minimized,
-                &i18n.t("common.enabled"),
+                i18n.t("common.enabled"),
                 &theme_snapshot,
             )
             .changed()
@@ -157,9 +157,9 @@ pub fn render(
                 let mut next_autostart = cfg.general.start_with_windows;
                 if feature_toggle_button(
                     ui,
-                    &i18n.t("common.start_with_windows"),
+                    i18n.t("common.start_with_windows"),
                     &mut next_autostart,
-                    &i18n.t("common.enabled"),
+                    i18n.t("common.enabled"),
                     &theme_snapshot,
                 )
                 .changed()
@@ -167,7 +167,7 @@ pub fn render(
                     on_cmd(WorkerCommand::SetAutostart(next_autostart));
                 }
                 if st.installed_copy_status.task_exists {
-                    status_badge(ui, &i18n.t("settings.autostart_elevated_badge"), ok_c);
+                    status_badge(ui, i18n.t("settings.autostart_elevated_badge"), ok_c);
                 }
             });
         });
@@ -204,17 +204,17 @@ pub fn render(
             );
             match copy.runtime_mode {
                 AppRuntimeMode::Installed => {
-                    status_badge(ui, &i18n.t("settings.runtime_mode_installed"), ok_c);
+                    status_badge(ui, i18n.t("settings.runtime_mode_installed"), ok_c);
                 }
                 AppRuntimeMode::Portable => {
                     status_badge(
                         ui,
-                        &i18n.t("settings.runtime_mode_portable"),
+                        i18n.t("settings.runtime_mode_portable"),
                         accent_color(&theme_snapshot),
                     );
                 }
                 AppRuntimeMode::CustomLocation => {
-                    status_badge(ui, &i18n.t("settings.runtime_mode_custom"), warn_c);
+                    status_badge(ui, i18n.t("settings.runtime_mode_custom"), warn_c);
                 }
             }
         });
@@ -265,17 +265,17 @@ pub fn render(
                 ui.label(format!("{}:", i18n.t("settings.installed_copy_path")));
                 ui.add(egui::Label::new(RichText::new(&copy.installed_path).monospace()).wrap());
                 if !copy.installed_exists {
-                    status_badge(ui, &i18n.t("settings.installed_status_missing"), warn_c);
+                    status_badge(ui, i18n.t("settings.installed_status_missing"), warn_c);
                 } else if copy.installed_is_outdated {
-                    status_badge(ui, &i18n.t("settings.installed_status_outdated"), warn_c);
+                    status_badge(ui, i18n.t("settings.installed_status_outdated"), warn_c);
                 } else {
-                    status_badge(ui, &i18n.t("settings.installed_status_current"), ok_c);
+                    status_badge(ui, i18n.t("settings.installed_status_current"), ok_c);
                 }
                 if !is_portable
                     && !copy.running_from_installed
                     && pill_button(
                         ui,
-                        &i18n.t("settings.update_installed_copy"),
+                        i18n.t("settings.update_installed_copy"),
                         copy.installed_is_outdated,
                         &theme_snapshot,
                     )
@@ -423,32 +423,32 @@ pub fn render(
                 match &st.update_status {
                     UpdateUiStatus::Idle => {}
                     UpdateUiStatus::Checking => {
-                        status_badge(ui, &i18n.t("updates.checking"), warn_c);
+                        status_badge(ui, i18n.t("updates.checking"), warn_c);
                     }
                     UpdateUiStatus::UpToDate { .. } => {
-                        status_badge(ui, &i18n.t("updates.up_to_date"), ok_c);
+                        status_badge(ui, i18n.t("updates.up_to_date"), ok_c);
                     }
                     UpdateUiStatus::NoReleasesPublished => {
                         status_badge(
                             ui,
-                            &i18n.t("updates.no_releases"),
+                            i18n.t("updates.no_releases"),
                             ui.visuals().weak_text_color(),
                         );
                     }
                     UpdateUiStatus::UpdateAvailable(_) => {
-                        status_badge(ui, &i18n.t("updates.available_badge"), ok_c);
+                        status_badge(ui, i18n.t("updates.available_badge"), ok_c);
                     }
                     UpdateUiStatus::Downloading { .. } => {
-                        status_badge(ui, &i18n.t("updates.downloading"), warn_c);
+                        status_badge(ui, i18n.t("updates.downloading"), warn_c);
                     }
                     UpdateUiStatus::ReadyToInstall(_) => {
-                        status_badge(ui, &i18n.t("updates.install_restart_btn"), ok_c);
+                        status_badge(ui, i18n.t("updates.install_restart_btn"), ok_c);
                     }
                     UpdateUiStatus::Applying { .. } => {
-                        status_badge(ui, &i18n.t("updates.applying"), warn_c);
+                        status_badge(ui, i18n.t("updates.applying"), warn_c);
                     }
                     UpdateUiStatus::Error(_) => {
-                        status_badge(ui, &i18n.t("common.status_error"), err_c);
+                        status_badge(ui, i18n.t("common.status_error"), err_c);
                     }
                 }
             });
@@ -457,9 +457,9 @@ pub fn render(
             ui.horizontal_wrapped(|ui| {
                 if feature_toggle_button(
                     ui,
-                    &i18n.t("updates.auto_check"),
+                    i18n.t("updates.auto_check"),
                     &mut cfg.general.auto_check_updates,
-                    &i18n.t("common.enabled"),
+                    i18n.t("common.enabled"),
                     &theme_snapshot,
                 )
                 .changed()
@@ -469,9 +469,9 @@ pub fn render(
                 }
                 if feature_toggle_button(
                     ui,
-                    &i18n.t("updates.allow_unsigned"),
+                    i18n.t("updates.allow_unsigned"),
                     &mut cfg.general.allow_unsigned_sha256_updates,
-                    &i18n.t("common.enabled"),
+                    i18n.t("common.enabled"),
                     &theme_snapshot,
                 )
                 .changed()
@@ -532,9 +532,9 @@ pub fn render(
                         }
                         ui.weak(format!("• {} ({size_mb:.2} MB)", rel.binary_asset.name));
                         if rel.checksum_asset.is_some() {
-                            status_badge(ui, &i18n.t("updates.checksum_ok"), ok_c);
+                            status_badge(ui, i18n.t("updates.checksum_ok"), ok_c);
                         } else {
-                            status_badge(ui, &i18n.t("updates.checksum_missing"), warn_c);
+                            status_badge(ui, i18n.t("updates.checksum_missing"), warn_c);
                         }
                     });
                     if !rel.notes.trim().is_empty() {
@@ -551,7 +551,7 @@ pub fn render(
                     ui.add_enabled_ui(rel.checksum_asset.is_some(), |ui| {
                         if pill_button(
                             ui,
-                            &i18n.t("updates.download_verify_btn"),
+                            i18n.t("updates.download_verify_btn"),
                             rel.checksum_asset.is_some(),
                             &theme_snapshot,
                         )
@@ -577,7 +577,7 @@ pub fn render(
                             thumbprint,
                             ..
                         } => {
-                            status_badge(ui, &i18n.t("updates.sig_valid"), ok_c);
+                            status_badge(ui, i18n.t("updates.sig_valid"), ok_c);
                             ui.weak(format!("{subject} ({thumbprint})"));
                         }
                         UpdateSignatureStatus::UnpinnedSigner {
@@ -585,14 +585,14 @@ pub fn render(
                             thumbprint,
                             ..
                         } => {
-                            status_badge(ui, &i18n.t("updates.sig_unpinned"), warn_c);
+                            status_badge(ui, i18n.t("updates.sig_unpinned"), warn_c);
                             ui.weak(format!("{subject} ({thumbprint})"));
                         }
                         UpdateSignatureStatus::UnsignedSha256Only => {
-                            status_badge(ui, &i18n.t("updates.sig_unsigned"), warn_c);
+                            status_badge(ui, i18n.t("updates.sig_unsigned"), warn_c);
                         }
                         UpdateSignatureStatus::Rejected(reason) => {
-                            status_badge(ui, &i18n.t("updates.sig_rejected"), err_c);
+                            status_badge(ui, i18n.t("updates.sig_rejected"), err_c);
                             ui.colored_label(err_c, reason);
                         }
                     });
@@ -600,7 +600,7 @@ pub fn render(
                     if staged.can_install(cfg.general.allow_unsigned_sha256_updates) {
                         if pill_button(
                             ui,
-                            &i18n.t("updates.install_restart_btn"),
+                            i18n.t("updates.install_restart_btn"),
                             true,
                             &theme_snapshot,
                         )
@@ -646,9 +646,9 @@ pub fn render(
         ui.horizontal_wrapped(|ui| {
             section_title(ui, i18n.t("settings.pawnio_section"), &theme_snapshot);
             if st.pawnio_cpu_active {
-                status_badge(ui, &i18n.t("monitor.pawnio_active"), ok_c);
+                status_badge(ui, i18n.t("monitor.pawnio_active"), ok_c);
             } else {
-                status_badge(ui, &i18n.t("common.disabled"), warn_c);
+                status_badge(ui, i18n.t("common.disabled"), warn_c);
             }
         });
         ui.add_space(4.0);
@@ -659,7 +659,7 @@ pub fn render(
                 ui.weak(i18n.t("monitor.installing_pawnio"));
             } else if pill_button(
                 ui,
-                &i18n.t("monitor.install_pawnio"),
+                i18n.t("monitor.install_pawnio"),
                 !st.pawnio_cpu_active,
                 &theme_snapshot,
             )

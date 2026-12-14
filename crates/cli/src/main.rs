@@ -8,7 +8,6 @@ use omvix_windows::{
     system_info, WindowsBatteryBackend, WindowsCpuTuningBackend, WindowsDiagnosticsBackend,
     WindowsDisplayBackend, WindowsTelemetryBackend, WindowsThermalFanBackend,
 };
-use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -225,13 +224,9 @@ fn main() -> ExitCode {
         Commands::ExportDiagnostics { out } => match run_diagnostics() {
             Ok(report) => match serde_json::to_string_pretty(&report) {
                 Ok(json) => {
-                    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
-                        if let Err(err) = fs::create_dir_all(parent) {
-                            eprintln!("Failed to create directory {}: {err}", parent.display());
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                    if let Err(err) = fs::write(&out, json) {
+                    let redacted = omvix_core::support_bundle::redact_user_paths(&json);
+                    if let Err(err) = omvix_core::write_bytes_atomically(&out, redacted.as_bytes())
+                    {
                         eprintln!("Failed to write {}: {err}", out.display());
                         ExitCode::FAILURE
                     } else {
@@ -265,7 +260,9 @@ fn main() -> ExitCode {
                 files.len()
             );
             for file in files {
-                let size = fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+                let size = std::fs::symlink_metadata(&file)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
                 println!("  - {} ({} bytes)", file.display(), size);
             }
             ExitCode::SUCCESS

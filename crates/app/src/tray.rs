@@ -441,7 +441,7 @@ impl TrayController {
                 BatteryChargeMode::Hold => i18n.t("app.tray.tooltip_hold"),
                 BatteryChargeMode::Inhibit => i18n.t("app.tray.tooltip_inhibit"),
                 BatteryChargeMode::Unknown => i18n.t("app.tray.tooltip_unknown"),
-                BatteryChargeMode::Auto => "Omvix Hub".to_string(),
+                BatteryChargeMode::Auto => "Omvix Hub",
             };
             let tooltip = format!("{base_tip} [{mode_name}]");
             let _ = self._tray.set_tooltip(Some(&tooltip));

@@ -1,6 +1,5 @@
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -67,12 +66,19 @@ pub fn resolve_startup_safe_mode(
     }
 }
 
+const MAX_CRASH_GUARD_FILE_BYTES: u64 = 256 * 1024;
+
 impl CrashGuardState {
     pub fn load_from_path(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Ok(raw) = crate::read_file_to_string_bounded(path, MAX_CRASH_GUARD_FILE_BYTES) else {
             return Self::default();
         };
-        serde_json::from_str::<Self>(&raw).unwrap_or_default()
+        let mut parsed = serde_json::from_str::<Self>(&raw).unwrap_or_default();
+        if parsed.launches.len() > MAX_STORED_LAUNCHES {
+            let excess = parsed.launches.len() - MAX_STORED_LAUNCHES;
+            parsed.launches.drain(..excess);
+        }
+        parsed
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
@@ -155,6 +161,7 @@ impl CrashGuardState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn crash_loop_triggers_after_three_post_apply_crashes_and_ignores_safe_launches() {

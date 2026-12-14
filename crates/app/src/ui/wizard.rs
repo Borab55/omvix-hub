@@ -137,10 +137,10 @@ pub fn render(
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if wizard.step + 1 < WizardState::STEP_COUNT {
-                    if pill_button(ui, &i18n.t("wizard.next"), true, t).clicked() {
+                    if pill_button(ui, i18n.t("wizard.next"), true, t).clicked() {
                         wizard.next();
                     }
-                } else if pill_button(ui, &i18n.t("wizard.finish"), true, t).clicked() {
+                } else if pill_button(ui, i18n.t("wizard.finish"), true, t).clicked() {
                     actions.finished = true;
                 }
 
@@ -177,7 +177,6 @@ fn render_step_board(
         .as_ref()
         .map(|d| d.identity.model.trim())
         .filter(|m| !m.is_empty())
-        .map(str::to_string)
         .unwrap_or_else(|| i18n.t("wizard.detecting"));
     ui.label(RichText::new(model).strong().size(13.5));
 
@@ -185,23 +184,23 @@ fn render_step_board(
         let board_disp = if st.board_id.is_empty() {
             i18n.t("wizard.detecting")
         } else {
-            st.board_id.clone()
+            st.board_id.as_str()
         };
         ui.label(format!("{}: {board_disp}", i18n.t("diagnostics.board_id")));
         if !st.board_id.is_empty() {
             if st.board_known {
-                status_badge(ui, &i18n.t("wizard.board_verified"), status_ok(t));
+                status_badge(ui, i18n.t("wizard.board_verified"), status_ok(t));
             } else {
-                status_badge(ui, &i18n.t("wizard.board_unknown"), status_warn(t));
+                status_badge(ui, i18n.t("wizard.board_unknown"), status_warn(t));
             }
         }
     });
 
     ui.horizontal_wrapped(|ui| {
         if st.security.is_admin {
-            status_badge(ui, &i18n.t("app.admin_active"), status_ok(t));
+            status_badge(ui, i18n.t("app.admin_active"), status_ok(t));
         } else {
-            status_badge(ui, &i18n.t("wizard.standard_user"), status_warn(t));
+            status_badge(ui, i18n.t("wizard.standard_user"), status_warn(t));
             if ui.button(i18n.t("app.restart_as_admin")).clicked() {
                 actions.restart_admin = true;
             }
@@ -225,7 +224,7 @@ fn render_step_board(
     if !st.board_known && !st.bios_writes_allowed && !st.board_id.is_empty() {
         ui.add_space(6.0);
         ui.weak(RichText::new(i18n.t("board.experimental_desc")).size(11.0));
-        if pill_button(ui, &i18n.t("board.approve_experimental"), false, t).clicked() {
+        if pill_button(ui, i18n.t("board.approve_experimental"), false, t).clicked() {
             cfg.general.experimental_board_id = Some(st.board_id.clone());
             on_save();
             on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
@@ -249,9 +248,9 @@ fn render_step_autostart(
     let mut next_autostart = cfg.general.start_with_windows;
     if feature_toggle_button(
         ui,
-        &i18n.t("wizard.autostart_toggle"),
+        i18n.t("wizard.autostart_toggle"),
         &mut next_autostart,
-        &i18n.t("common.enabled"),
+        i18n.t("common.enabled"),
         t,
     )
     .changed()
@@ -262,9 +261,9 @@ fn render_step_autostart(
     ui.add_space(4.0);
     if feature_toggle_button(
         ui,
-        &i18n.t("settings.start_minimized"),
+        i18n.t("settings.start_minimized"),
         &mut cfg.general.start_minimized,
-        &i18n.t("common.enabled"),
+        i18n.t("common.enabled"),
         t,
     )
     .changed()
@@ -294,12 +293,12 @@ fn render_step_pawnio(
 
     ui.horizontal_wrapped(|ui| {
         if st.pawnio_cpu_active {
-            status_badge(ui, &i18n.t("monitor.pawnio_active"), status_ok(t));
+            status_badge(ui, i18n.t("monitor.pawnio_active"), status_ok(t));
             if let Some(temp) = st.telemetry.cpu_temp_c {
                 ui.label(RichText::new(format!("{temp:.1} °C")).strong());
             }
         } else {
-            status_badge(ui, &i18n.t("common.disabled"), status_warn(t));
+            status_badge(ui, i18n.t("common.disabled"), status_warn(t));
         }
     });
 
@@ -307,7 +306,7 @@ fn render_step_pawnio(
     if st.pawnio_installing {
         ui.weak(i18n.t("monitor.installing_pawnio"));
     } else if !st.pawnio_cpu_active
-        && pill_button(ui, &i18n.t("monitor.install_pawnio"), true, t).clicked()
+        && pill_button(ui, i18n.t("monitor.install_pawnio"), true, t).clicked()
     {
         on_cmd(WorkerCommand::InstallPawnIo);
     }
@@ -347,7 +346,7 @@ fn render_step_battery(
         for (id, key, stop, start, en) in presets {
             let selected =
                 cfg.battery.enabled == en && (!en || cfg.battery.stop_threshold_pct == stop);
-            if pill_button(ui, &i18n.t(key), selected, t).clicked() {
+            if pill_button(ui, i18n.t(key), selected, t).clicked() {
                 cfg.battery.enabled = en;
                 cfg.battery.stop_threshold_pct = stop;
                 cfg.battery.start_threshold_pct = start;
@@ -366,9 +365,9 @@ fn render_step_battery(
     ui.add_space(6.0);
     if feature_toggle_button(
         ui,
-        &i18n.t("battery.charge_limit"),
+        i18n.t("battery.charge_limit"),
         &mut cfg.battery.enabled,
-        &i18n.t("common.enabled"),
+        i18n.t("common.enabled"),
         t,
     )
     .changed()
@@ -388,9 +387,9 @@ fn render_step_battery(
     ui.add_space(4.0);
     if feature_toggle_button(
         ui,
-        &i18n.t("battery.hold_when_shutdown"),
+        i18n.t("battery.hold_when_shutdown"),
         &mut cfg.battery.hold_when_shutdown,
-        &i18n.t("common.enabled"),
+        i18n.t("common.enabled"),
         t,
     )
     .changed()
@@ -404,27 +403,27 @@ fn render_step_battery(
         ui.label(format!("{}:", i18n.t("battery.service_name_label")));
         match st.battery_service.state {
             BatteryServiceState::Running => {
-                status_badge(ui, &i18n.t("battery.service_state_running"), status_ok(t));
+                status_badge(ui, i18n.t("battery.service_state_running"), status_ok(t));
             }
             BatteryServiceState::Stopped => {
-                status_badge(ui, &i18n.t("battery.service_state_stopped"), status_warn(t));
+                status_badge(ui, i18n.t("battery.service_state_stopped"), status_warn(t));
             }
             BatteryServiceState::Starting | BatteryServiceState::Stopping => {
                 status_badge(
                     ui,
-                    &i18n.t("battery.service_state_transitioning"),
+                    i18n.t("battery.service_state_transitioning"),
                     status_warn(t),
                 );
             }
             BatteryServiceState::NotInstalled | BatteryServiceState::Unknown => {
                 status_badge(
                     ui,
-                    &i18n.t("battery.service_state_not_installed"),
+                    i18n.t("battery.service_state_not_installed"),
                     status_warn(t),
                 );
                 if st.security.is_admin
                     && !st.battery_service_busy
-                    && pill_button(ui, &i18n.t("battery.service_install"), false, t).clicked()
+                    && pill_button(ui, i18n.t("battery.service_install"), false, t).clicked()
                 {
                     on_save();
                     on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
@@ -441,7 +440,7 @@ fn render_step_summary(ui: &mut Ui, cfg: &AppConfig, st: &SharedState, i18n: &I1
     ui.add_space(6.0);
 
     let board_val = if st.board_id.is_empty() {
-        i18n.t("wizard.detecting")
+        i18n.t("wizard.detecting").to_string()
     } else if st.board_known {
         format!("{} ({})", st.board_id, i18n.t("wizard.board_verified"))
     } else if st.bios_writes_allowed {
@@ -476,7 +475,7 @@ fn render_step_summary(ui: &mut Ui, cfg: &AppConfig, st: &SharedState, i18n: &I1
         };
         format!("{}% ({})", cfg.battery.stop_threshold_pct, i18n.t(off_key))
     } else {
-        i18n.t("common.disabled")
+        i18n.t("common.disabled").to_string()
     };
     ui.label(format!("• {}: {bat_val}", i18n.t("wizard.summary_battery")));
 

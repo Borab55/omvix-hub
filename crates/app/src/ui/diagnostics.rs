@@ -20,10 +20,10 @@ pub fn render(
     ui.heading(i18n.t("diagnostics.title"));
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
-        if pill_button(ui, &i18n.t("diagnostics.run_probe"), false, t).clicked() {
+        if pill_button(ui, i18n.t("diagnostics.run_probe"), false, t).clicked() {
             on_cmd(WorkerCommand::RefreshDiagnostics);
         }
-        if pill_button(ui, &i18n.t("diagnostics.export_json"), false, t).clicked() {
+        if pill_button(ui, i18n.t("diagnostics.export_json"), false, t).clicked() {
             let out_path = default_desktop_or_temp_file("omvix-diagnostics.json");
             on_cmd(WorkerCommand::ExportDiagnostics(out_path));
         }
@@ -32,7 +32,7 @@ pub fn render(
         } else {
             i18n.t("support_bundle.create_btn")
         };
-        if pill_button_enabled(ui, &bundle_lbl, false, !st.support_bundle_busy, t).clicked() {
+        if pill_button_enabled(ui, bundle_lbl, false, !st.support_bundle_busy, t).clicked() {
             on_cmd(WorkerCommand::CreateSupportBundle(
                 default_support_bundle_path(),
             ));
@@ -43,7 +43,7 @@ pub fn render(
     if let Some(ref zip_path) = st.last_support_bundle_path {
         card_frame(t).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                status_badge(ui, &i18n.t("support_bundle.saved_label"), ok_c);
+                status_badge(ui, i18n.t("support_bundle.saved_label"), ok_c);
                 ui.add(
                     egui::Label::new(RichText::new(zip_path.display().to_string()).monospace())
                         .wrap(),
@@ -172,7 +172,7 @@ pub fn render(
         card_frame(t).show(ui, |ui| {
             section_title(ui, i18n.t("conflicts.title"), t);
             if diag.conflict_services.is_empty() {
-                status_badge(ui, &i18n.t("conflicts.none_detected"), ok_c);
+                status_badge(ui, i18n.t("conflicts.none_detected"), ok_c);
             } else {
                 for svc in &diag.conflict_services {
                     ui.horizontal_wrapped(|ui| {

@@ -1,13 +1,27 @@
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub const PORTABLE_FLAG_FILE: &str = "portable.flag";
 pub const PORTABLE_DATA_DIR_NAME: &str = "data";
 
-/// Returns `true` when a regular `portable.flag` file exists beside `exe_path`.
+static PORTABLE_DATA_DIR_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Returns `true` when a regular, non-reparse `portable.flag` file exists beside `exe_path`
+/// and neither the executable directory nor `data` / `data/logs` is a symlink/reparse point.
 pub fn is_portable_mode_for_exe(exe_path: &Path) -> bool {
-    exe_path
-        .parent()
-        .is_some_and(|dir| dir.join(PORTABLE_FLAG_FILE).is_file())
+    let Some(dir) = exe_path.parent() else {
+        return false;
+    };
+    let flag = dir.join(PORTABLE_FLAG_FILE);
+    if !flag.is_file()
+        || crate::is_path_reparse_or_symlink(dir)
+        || crate::is_path_reparse_or_symlink(&flag)
+    {
+        return false;
+    }
+    let data_dir = dir.join(PORTABLE_DATA_DIR_NAME);
+    !(crate::is_path_reparse_or_symlink(&data_dir)
+        || crate::is_path_reparse_or_symlink(&data_dir.join("logs")))
 }
 
 /// Returns `<exe_dir>/data` when Portable Mode is active beside `exe_path`.
@@ -21,20 +35,21 @@ pub fn portable_data_dir_for_exe(exe_path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Returns `true` when the currently running executable sits next to a `portable.flag` file.
+/// Returns `true` when the currently running executable sits next to a `portable.flag` file (cached).
 pub fn is_portable_mode() -> bool {
-    std::env::current_exe()
-        .ok()
-        .as_deref()
-        .is_some_and(is_portable_mode_for_exe)
+    portable_data_dir().is_some()
 }
 
-/// Returns `<exe_dir>/data` for the running executable when Portable Mode is active.
+/// Returns `<exe_dir>/data` for the running executable when Portable Mode is active (cached).
 pub fn portable_data_dir() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .as_deref()
-        .and_then(portable_data_dir_for_exe)
+    PORTABLE_DATA_DIR_CACHE
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .as_deref()
+                .and_then(portable_data_dir_for_exe)
+        })
+        .clone()
 }
 
 /// Resolves `config.toml` into `<exe_dir>/data/config.toml` when portable mode is enabled,

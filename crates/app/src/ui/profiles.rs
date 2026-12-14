@@ -34,7 +34,7 @@ impl Default for ProfilesDraftState {
     }
 }
 
-fn perf_label(i18n: &I18n, mode: PerformanceMode) -> String {
+fn perf_label(i18n: &I18n, mode: PerformanceMode) -> &str {
     match mode {
         PerformanceMode::Quiet => i18n.t("thermal.mode_quiet"),
         PerformanceMode::Balanced => i18n.t("thermal.mode_balanced"),
@@ -42,7 +42,7 @@ fn perf_label(i18n: &I18n, mode: PerformanceMode) -> String {
     }
 }
 
-fn fan_label_opt(i18n: &I18n, fan: Option<FanMode>) -> String {
+fn fan_label_opt(i18n: &I18n, fan: Option<FanMode>) -> &str {
     match fan {
         None => i18n.t("auto_profile.keep_current"),
         Some(FanMode::Auto) => i18n.t("fan.mode_auto"),
@@ -52,7 +52,7 @@ fn fan_label_opt(i18n: &I18n, fan: Option<FanMode>) -> String {
     }
 }
 
-fn curve_preset_label(i18n: &I18n, preset: FanCurvePreset) -> String {
+fn curve_preset_label(i18n: &I18n, preset: FanCurvePreset) -> &str {
     match preset {
         FanCurvePreset::Quiet => i18n.t("fan.preset_quiet"),
         FanCurvePreset::Balanced => i18n.t("fan.preset_balanced"),
@@ -61,7 +61,7 @@ fn curve_preset_label(i18n: &I18n, preset: FanCurvePreset) -> String {
     }
 }
 
-fn boost_label_opt(i18n: &I18n, boost: Option<CpuBoostMode>) -> String {
+fn boost_label_opt(i18n: &I18n, boost: Option<CpuBoostMode>) -> &str {
     match boost {
         None => i18n.t("auto_profile.keep_current"),
         Some(CpuBoostMode::Disabled) => i18n.t("cockpit.boost_off"),
@@ -230,9 +230,9 @@ pub fn render(
         ui.horizontal_wrapped(|ui| {
             if section_toggle_button(
                 ui,
-                &i18n.t("thermal.auto_profile"),
+                i18n.t("thermal.auto_profile"),
                 &mut cfg.auto_profile.enabled,
-                &i18n.t("common.enabled"),
+                i18n.t("common.enabled"),
                 t,
             )
             .changed()
@@ -242,10 +242,10 @@ pub fn render(
             }
             match st.telemetry.ac_connected {
                 Some(true) => {
-                    status_badge(ui, &i18n.t("dashboard.power_source_ac"), status_ok(t));
+                    status_badge(ui, i18n.t("dashboard.power_source_ac"), status_ok(t));
                 }
                 Some(false) => {
-                    status_badge(ui, &i18n.t("dashboard.power_source_dc"), status_warn(t));
+                    status_badge(ui, i18n.t("dashboard.power_source_dc"), status_warn(t));
                 }
                 None => {}
             }
@@ -270,7 +270,7 @@ pub fn render(
             changed |= render_power_source_profile(
                 ui,
                 "auto_ac",
-                &i18n.t("thermal.ac_profile"),
+                i18n.t("thermal.ac_profile"),
                 i18n,
                 &mut cfg.auto_profile.ac_performance_mode,
                 &mut cfg.auto_profile.ac_fan_mode,
@@ -282,7 +282,7 @@ pub fn render(
             changed |= render_power_source_profile(
                 ui,
                 "auto_dc",
-                &i18n.t("thermal.dc_profile"),
+                i18n.t("thermal.dc_profile"),
                 i18n,
                 &mut cfg.auto_profile.dc_performance_mode,
                 &mut cfg.auto_profile.dc_fan_mode,
@@ -293,9 +293,9 @@ pub fn render(
             ui.add_space(4.0);
             if feature_toggle_button(
                 ui,
-                &i18n.t("auto_profile.dim_keyboard_on_battery"),
+                i18n.t("auto_profile.dim_keyboard_on_battery"),
                 &mut cfg.auto_profile.dim_keyboard_on_battery,
-                &i18n.t("common.enabled"),
+                i18n.t("common.enabled"),
                 t,
             )
             .changed()
@@ -316,9 +316,9 @@ pub fn render(
         ui.horizontal_wrapped(|ui| {
             if section_toggle_button(
                 ui,
-                &i18n.t("profiles.app_profiles_title"),
+                i18n.t("profiles.app_profiles_title"),
                 &mut cfg.app_profiles.enabled,
-                &i18n.t("common.enabled"),
+                i18n.t("common.enabled"),
                 t,
             )
             .changed()
@@ -333,7 +333,7 @@ pub fn render(
                     status_ok(t),
                 );
             } else if cfg.app_profiles.enabled {
-                status_badge(ui, &i18n.t("profiles.idle_badge"), accent);
+                status_badge(ui, i18n.t("profiles.idle_badge"), accent);
             }
         });
 
@@ -383,7 +383,7 @@ pub fn render(
                 let preview = if selected_pick.trim().is_empty() {
                     i18n.t("profiles.select_process")
                 } else {
-                    selected_pick.clone()
+                    selected_pick.as_str()
                 };
                 egui::ComboBox::from_id_salt("app_prof_pick_running")
                     .selected_text(preview)
@@ -483,7 +483,7 @@ pub fn render(
                             draft
                                 .new_refresh_hz
                                 .map(|h| i18n.t_fmt("display.hz", &[("hz", &h.to_string())]))
-                                .unwrap_or_else(|| i18n.t("auto_profile.keep_current")),
+                                .unwrap_or_else(|| i18n.t("auto_profile.keep_current").to_string()),
                         )
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
@@ -522,7 +522,7 @@ pub fn render(
                     });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if pill_button(ui, &i18n.t("profiles.add_rule"), true, t).clicked() {
+                    if pill_button(ui, i18n.t("profiles.add_rule"), true, t).clicked() {
                         match normalize_exe_name(&draft.new_exe) {
                             Some(exe_name) => {
                                 let name = if draft.new_name.trim().is_empty() {
@@ -549,7 +549,8 @@ pub fn render(
                                 on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
                             }
                             None => {
-                                draft.error_msg = Some(i18n.t("profiles.invalid_exe_error"));
+                                draft.error_msg =
+                                    Some(i18n.t("profiles.invalid_exe_error").to_string());
                             }
                         }
                     }
@@ -581,7 +582,7 @@ pub fn render(
                             ui,
                             &label,
                             &mut rule.enabled,
-                            &i18n.t("common.enabled"),
+                            i18n.t("common.enabled"),
                             t,
                         )
                         .changed()
@@ -601,7 +602,7 @@ pub fn render(
                         ui.monospace(&rule.exe_name);
 
                         if is_active {
-                            status_badge(ui, &i18n.t("profiles.rule_running_badge"), status_ok(t));
+                            status_badge(ui, i18n.t("profiles.rule_running_badge"), status_ok(t));
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -611,7 +612,7 @@ pub fn render(
                         });
                     });
 
-                    let mut tags = vec![perf_label(i18n, rule.performance_mode)];
+                    let mut tags = vec![perf_label(i18n, rule.performance_mode).to_string()];
                     if let Some(fm) = rule.fan_mode {
                         let fan_str = match (fm, rule.curve_preset) {
                             (FanMode::CustomCurve, Some(preset)) => format!(
@@ -619,7 +620,7 @@ pub fn render(
                                 fan_label_opt(i18n, Some(fm)),
                                 curve_preset_label(i18n, preset)
                             ),
-                            _ => fan_label_opt(i18n, Some(fm)),
+                            _ => fan_label_opt(i18n, Some(fm)).to_string(),
                         };
                         tags.push(fan_str);
                     }

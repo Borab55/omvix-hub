@@ -221,9 +221,9 @@ pub fn render(
         ui.horizontal_wrapped(|ui| {
             if section_toggle_button(
                 ui,
-                &i18n.t("hotkeys.omen_key"),
+                i18n.t("hotkeys.omen_key"),
                 &mut cfg.hotkeys.capture_omen_key,
-                &i18n.t("common.enabled"),
+                i18n.t("common.enabled"),
                 t,
             )
             .changed()
@@ -281,9 +281,9 @@ pub fn render(
                         !cmd_trimmed.is_empty() && is_valid_custom_command_syntax(cmd_trimmed);
                     if !cmd_trimmed.is_empty() {
                         if cmd_valid {
-                            status_badge(ui, &i18n.t("common.status_ok"), ok_c);
+                            status_badge(ui, i18n.t("common.status_ok"), ok_c);
                         } else {
-                            status_badge(ui, &i18n.t("common.status_error"), err_c);
+                            status_badge(ui, i18n.t("common.status_error"), err_c);
                         }
                     }
                     if ui
@@ -334,7 +334,7 @@ pub fn render(
                     (i18n.t("common.status_error"), err_c)
                 }
             };
-            status_badge(ui, &badge_text, badge_color);
+            status_badge(ui, badge_text, badge_color);
             if let HotkeyBindStatus::Bound(combo) = bind_status {
                 ui.weak(combo);
             }
@@ -352,7 +352,8 @@ pub fn render(
                     on_rebind_hotkeys();
                 }
                 ShortcutCaptureResult::RejectedNeedsModifier(_) => {
-                    draft.capture_error = Some(i18n.t("hotkeys.modifier_required_hint"));
+                    draft.capture_error =
+                        Some(i18n.t("hotkeys.modifier_required_hint").to_string());
                 }
                 ShortcutCaptureResult::Cancelled => {
                     draft.capturing_shortcut = false;
@@ -367,9 +368,12 @@ pub fn render(
 
         ui.horizontal_wrapped(|ui| {
             let display_text = if draft.capturing_shortcut {
-                live_preview.unwrap_or_else(|| i18n.t("hotkeys.recording_prompt"))
+                live_preview
+                    .as_deref()
+                    .unwrap_or_else(|| i18n.t("hotkeys.recording_prompt"))
+                    .to_string()
             } else if cfg.hotkeys.global_toggle_shortcut.trim().is_empty() {
-                i18n.t("hotkeys.not_set")
+                i18n.t("hotkeys.not_set").to_string()
             } else {
                 cfg.hotkeys.global_toggle_shortcut.trim().to_string()
             };
@@ -416,7 +420,7 @@ pub fn render(
             } else {
                 i18n.t("hotkeys.record_btn")
             };
-            if pill_button(ui, &record_label, draft.capturing_shortcut, t).clicked() {
+            if pill_button(ui, record_label, draft.capturing_shortcut, t).clicked() {
                 draft.capturing_shortcut = !draft.capturing_shortcut;
                 draft.capture_error = None;
             }
@@ -434,9 +438,9 @@ pub fn render(
             #[cfg(windows)]
             if !cfg.hotkeys.global_toggle_shortcut.trim().is_empty() {
                 if parse_shortcut(&cfg.hotkeys.global_toggle_shortcut).is_ok() {
-                    status_badge(ui, &i18n.t("common.status_ok"), ok_c);
+                    status_badge(ui, i18n.t("common.status_ok"), ok_c);
                 } else {
-                    status_badge(ui, &i18n.t("common.status_error"), err_c);
+                    status_badge(ui, i18n.t("common.status_error"), err_c);
                 }
             }
         });

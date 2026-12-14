@@ -365,20 +365,25 @@ impl CustomThemeConfig {
 
     /// Decodes an `OMVIX2|...`, legacy `OMVIX1|...`, or raw JSON `CustomThemeConfig`.
     pub fn decode_share_code(raw: &str) -> Result<Self> {
+        const MAX_THEME_SHARE_CODE_BYTES: usize = 16 * 1024;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(OmvixError::Config("Theme share code is empty".to_string()));
         }
+        if trimmed.len() > MAX_THEME_SHARE_CODE_BYTES {
+            return Err(OmvixError::Config(
+                "Theme share code exceeds maximum allowed length".to_string(),
+            ));
+        }
 
         if trimmed.starts_with('{') {
-            let mut decoded = serde_json::from_str::<Self>(trimmed)
+            let val: serde_json::Value = serde_json::from_str(trimmed)
                 .map_err(|e| OmvixError::Config(format!("Invalid theme JSON: {e}")))?;
-            if let Ok(serde_json::Value::Object(map)) =
-                serde_json::from_str::<serde_json::Value>(trimmed)
-            {
-                if !map.contains_key("control_bg") {
-                    decoded.apply_legacy_extended_migration();
-                }
+            let has_control_bg = val.get("control_bg").is_some();
+            let mut decoded: CustomThemeConfig = serde_json::from_value(val)
+                .map_err(|e| OmvixError::Config(format!("Invalid theme JSON: {e}")))?;
+            if !has_control_bg {
+                decoded.apply_legacy_extended_migration();
             }
             let trimmed_name = decoded.name.trim();
             decoded.name = if trimmed_name.is_empty() {
@@ -941,20 +946,74 @@ pub fn split_legacy_command(raw: &str) -> (String, String) {
 }
 
 /// Validates syntactic safety of a custom command target path: non-empty, `.exe` or `.lnk`,
-/// without control characters or shell chaining operators.
+/// non-interpreter, without control characters, quotes, or shell chaining operators.
 pub fn is_valid_custom_command_syntax(path: &str) -> bool {
+    const DISALLOWED_INTERPRETERS: &[&str] = &[
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "rundll32.exe",
+        "regsvr32.exe",
+    ];
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return false;
     }
     if trimmed
         .chars()
-        .any(|c| matches!(c, '\0' | '\r' | '\n' | '&' | '|' | ';' | '<' | '>' | '`'))
+        .any(|c| c.is_control() || matches!(c, '"' | '&' | '|' | ';' | '<' | '>' | '`'))
     {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    (lower.ends_with(".exe") && lower.len() > 4) || (lower.ends_with(".lnk") && lower.len() > 4)
+    let valid_ext = (lower.ends_with(".exe") && lower.len() > 4)
+        || (lower.ends_with(".lnk") && lower.len() > 4);
+    if !valid_ext {
+        return false;
+    }
+    let base = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
+    !DISALLOWED_INTERPRETERS.contains(&base)
+}
+
+fn has_shell_chaining_operator(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '&' | '|' | ';' | '<' | '>' | '`'))
+}
+
+fn is_safe_custom_log_dir(dir: &Path) -> bool {
+    use std::path::Component;
+
+    let raw = dir.as_os_str().to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    if trimmed.starts_with(r"\\") || !dir.is_absolute() {
+        return false;
+    }
+    if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    let lower = trimmed.replace('/', "\\").to_ascii_lowercase();
+    let without_drive = lower
+        .strip_prefix(|c: char| c.is_ascii_alphabetic())
+        .and_then(|s| s.strip_prefix(':'))
+        .unwrap_or(&lower);
+    for forbidden in [
+        r"\windows",
+        r"\program files",
+        r"\program files (x86)",
+        r"\programdata",
+        r"\users\public",
+    ] {
+        if without_drive == forbidden || without_drive.starts_with(&format!("{forbidden}\\")) {
+            return false;
+        }
+    }
+    !crate::is_path_reparse_or_symlink(dir) && !crate::has_reparse_or_symlink_ancestor(dir)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1014,13 +1073,23 @@ pub struct ConfigLoadOutcome {
     pub load_error: Option<String>,
 }
 
-/// Builds `<file>.bad-<stamp>` in the same directory as `path`.
+/// Builds `<file>.bad-<stamp>` in the same directory as `path`, sanitizing `stamp`.
 pub fn corrupt_backup_path(path: &Path, stamp: &str) -> PathBuf {
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "config.toml".to_string());
-    let candidate = format!("{file_name}.bad-{stamp}");
+    let clean_stamp: String = stamp
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(48)
+        .collect();
+    let safe_stamp = if clean_stamp.is_empty() {
+        "corrupt"
+    } else {
+        clean_stamp.as_str()
+    };
+    let candidate = format!("{file_name}.bad-{safe_stamp}");
     match path.parent() {
         Some(parent) => parent.join(candidate),
         None => PathBuf::from(candidate),
@@ -1140,10 +1209,11 @@ impl AppConfig {
     }
 
     pub fn load_from_path_with_warnings(path: &Path) -> Result<(Self, Vec<String>)> {
-        if !path.exists() {
+        const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
+        if !path.exists() && !crate::is_path_reparse_or_symlink(path) {
             return Ok((Self::default(), Vec::new()));
         }
-        let raw = fs::read_to_string(path)?;
+        let raw = crate::read_file_to_string_bounded(path, MAX_CONFIG_FILE_BYTES)?;
         let mut cfg: Self = toml::from_str(&raw).map_err(|e| OmvixError::Config(e.to_string()))?;
         if cfg.config_version < 2 {
             // Migrate pre-v0.4.2 configs once to enable safe shutdown Hold by default.
@@ -1194,6 +1264,15 @@ impl AppConfig {
         self.overlay.sanitize();
         self.logging.max_total_mb = self.logging.max_total_mb.clamp(5, 100);
         self.logging.max_files = self.logging.max_files.clamp(1, 16);
+        if let Some(ref custom_log_dir) = self.logging.log_dir {
+            if !is_safe_custom_log_dir(custom_log_dir) {
+                self.logging.log_dir = None;
+                warnings.push(
+                    "Cleared unsafe or relative logging.log_dir override; using default log folder."
+                        .to_string(),
+                );
+            }
+        }
 
         self.thermal_fan.manual_speed_pct = self.thermal_fan.manual_speed_pct.clamp(0, 100);
         self.thermal_fan.gpu_manual_speed_pct = self.thermal_fan.gpu_manual_speed_pct.clamp(0, 100);
@@ -1363,7 +1442,8 @@ impl AppConfig {
         } else {
             let original = self.hotkeys.custom_command.trim().to_string();
             let (exe_part, split_args) = split_legacy_command(&original);
-            if is_valid_custom_command_syntax(&exe_part) {
+            let args_safe = split_args.is_empty() || !has_shell_chaining_operator(&split_args);
+            if is_valid_custom_command_syntax(&exe_part) && args_safe {
                 self.hotkeys.custom_command = exe_part;
                 if !split_args.is_empty() {
                     if self.hotkeys.custom_args.trim().is_empty() {
@@ -1380,9 +1460,10 @@ impl AppConfig {
             } else {
                 self.hotkeys.custom_command.clear();
                 self.hotkeys.custom_args.clear();
-                warnings.push(format!(
-                    "Cleared invalid custom_command for security (only .exe/.lnk allowed): {original}"
-                ));
+                warnings.push(
+                    "Cleared invalid custom_command for security (only non-shell .exe/.lnk targets without shell operators are allowed)."
+                        .to_string(),
+                );
             }
         }
 
@@ -1416,6 +1497,7 @@ impl AppConfig {
                 }
             }
         }
+        sanitized_rules.truncate(128);
         self.app_profiles.rules = sanitized_rules;
 
         warnings
@@ -1425,7 +1507,14 @@ impl AppConfig {
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
         let serialized =
             toml::to_string_pretty(self).map_err(|e| OmvixError::Config(e.to_string()))?;
-        if path.exists() && fs::read_to_string(path).ok().as_deref() == Some(serialized.as_str()) {
+        if fs::symlink_metadata(path)
+            .ok()
+            .is_some_and(|m| m.is_file() && m.len() == serialized.len() as u64)
+            && crate::read_file_to_string_bounded(path, 1024 * 1024)
+                .ok()
+                .as_deref()
+                == Some(serialized.as_str())
+        {
             return Ok(());
         }
         crate::write_bytes_atomically(path, serialized.as_bytes())?;
@@ -1677,6 +1766,18 @@ mod tests {
         assert!(cfg.hotkeys.custom_command.is_empty());
         assert!(cfg.hotkeys.custom_args.is_empty());
         assert!(!w2.is_empty());
+
+        cfg.hotkeys.custom_command = "cmd.exe /C calc && whoami".into();
+        let _ = cfg.sanitize();
+        assert!(cfg.hotkeys.custom_command.is_empty());
+
+        cfg.hotkeys.custom_command = "powershell.exe -NoProfile".into();
+        let _ = cfg.sanitize();
+        assert!(cfg.hotkeys.custom_command.is_empty());
+
+        cfg.hotkeys.custom_command = r"C:\Tools\tool.exe --ok && calc".into();
+        let _ = cfg.sanitize();
+        assert!(cfg.hotkeys.custom_command.is_empty());
 
         cfg.hotkeys.custom_command = r"C:\Users\Public\Shortcuts\Game.lnk".into();
         let w3 = cfg.sanitize();

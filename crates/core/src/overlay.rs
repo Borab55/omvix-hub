@@ -193,6 +193,7 @@ pub struct FpsTracker {
     self_pid: u32,
     samples_by_pid: HashMap<u32, VecDeque<f64>>,
     last_selected_pid: Option<u32>,
+    deltas_scratch: Vec<f64>,
 }
 
 impl FpsTracker {
@@ -203,18 +204,47 @@ impl FpsTracker {
     const MAX_FRAME_DT_SECS: f64 = 1.0;
     const MAX_SAMPLES_PER_PID: usize = 600;
     const MAX_DELTA_SAMPLES: usize = 240;
+    const MAX_TRACKED_PIDS: usize = 64;
 
     pub fn new(self_pid: u32) -> Self {
         Self {
             self_pid,
             samples_by_pid: HashMap::new(),
             last_selected_pid: None,
+            deltas_scratch: Vec::with_capacity(Self::MAX_DELTA_SAMPLES),
         }
     }
 
     pub fn record_present(&mut self, pid: u32, ts_secs: f64) {
         if pid == 0 || pid == self.self_pid || !ts_secs.is_finite() {
             return;
+        }
+        if !self.samples_by_pid.contains_key(&pid)
+            && self.samples_by_pid.len() >= Self::MAX_TRACKED_PIDS
+        {
+            let cutoff = ts_secs - Self::HISTORY_HORIZON_SECS;
+            self.samples_by_pid
+                .retain(|_, q| q.back().is_some_and(|&t| t >= cutoff));
+            if self.samples_by_pid.len() >= Self::MAX_TRACKED_PIDS {
+                if let Some(&oldest_pid) = self
+                    .samples_by_pid
+                    .iter()
+                    .min_by(|(_, a), (_, b)| {
+                        let ta = a.back().copied().unwrap_or(f64::NEG_INFINITY);
+                        let tb = b.back().copied().unwrap_or(f64::NEG_INFINITY);
+                        ta.total_cmp(&tb)
+                    })
+                    .map(|(k, _)| k)
+                {
+                    if Some(oldest_pid) != self.last_selected_pid {
+                        self.samples_by_pid.remove(&oldest_pid);
+                    } else if let Some(&other) =
+                        self.samples_by_pid.keys().find(|&&k| k != oldest_pid)
+                    {
+                        self.samples_by_pid.remove(&other);
+                    }
+                }
+            }
         }
         let q = self.samples_by_pid.entry(pid).or_default();
         if let Some(&last_ts) = q.back() {
@@ -291,21 +321,50 @@ impl FpsTracker {
             };
         };
 
-        let Some(q) = self.samples_by_pid.get(&pid) else {
-            return FpsSnapshot {
-                fps: None,
-                frametime_ms: None,
-                one_pct_low_fps: None,
-                active_pid: Some(pid),
-                source,
-            };
+        let q = match self.samples_by_pid.get(&pid) {
+            Some(q) => q,
+            None => {
+                return FpsSnapshot {
+                    fps: None,
+                    frametime_ms: None,
+                    one_pct_low_fps: None,
+                    active_pid: Some(pid),
+                    source,
+                };
+            }
         };
 
         let avg_cutoff = now_secs - Self::FPS_AVG_WINDOW_SECS;
-        let recent_ts: Vec<f64> = q.iter().copied().filter(|&t| t >= avg_cutoff).collect();
-        let all_deltas = valid_deltas(q, Self::MAX_DELTA_SAMPLES);
+        self.deltas_scratch.clear();
+        let cap = Self::MAX_DELTA_SAMPLES;
+        let skip = q.len().saturating_sub(cap + 1);
+        let mut iter = q.iter().copied().skip(skip);
+        let mut all_sum = 0.0f64;
+        let mut recent_sum = 0.0f64;
+        let mut recent_cnt = 0usize;
+        let mut first_recent_ts: Option<f64> = None;
+        let mut last_recent_ts: Option<f64> = None;
 
-        if all_deltas.is_empty() {
+        if let Some(mut prev) = iter.next() {
+            for cur in iter {
+                let dt = cur - prev;
+                if (Self::MIN_FRAME_DT_SECS..=Self::MAX_FRAME_DT_SECS).contains(&dt) {
+                    self.deltas_scratch.push(dt);
+                    all_sum += dt;
+                    if prev >= avg_cutoff {
+                        if first_recent_ts.is_none() {
+                            first_recent_ts = Some(prev);
+                        }
+                        last_recent_ts = Some(cur);
+                        recent_sum += dt;
+                        recent_cnt += 1;
+                    }
+                }
+                prev = cur;
+            }
+        }
+
+        if self.deltas_scratch.is_empty() {
             return FpsSnapshot {
                 fps: None,
                 frametime_ms: None,
@@ -315,32 +374,29 @@ impl FpsTracker {
             };
         }
 
-        let avg_dt = if recent_ts.len() >= 2 {
-            let span = recent_ts[recent_ts.len() - 1] - recent_ts[0];
-            let recent_deltas = valid_deltas(&recent_ts, Self::MAX_DELTA_SAMPLES);
-            if !recent_deltas.is_empty() && span > 0.05 {
-                let sum: f64 = recent_deltas.iter().sum();
-                sum / recent_deltas.len() as f64
-            } else {
-                all_deltas.iter().sum::<f64>() / all_deltas.len() as f64
-            }
+        let avg_dt = if recent_cnt > 0
+            && first_recent_ts
+                .zip(last_recent_ts)
+                .is_some_and(|(a, b)| (b - a) > 0.05)
+        {
+            recent_sum / recent_cnt as f64
         } else {
-            all_deltas.iter().sum::<f64>() / all_deltas.len() as f64
+            all_sum / self.deltas_scratch.len() as f64
         };
 
         let fps = (1.0 / avg_dt).clamp(0.1, 2000.0) as f32;
 
-        let tail_start = all_deltas.len().saturating_sub(12);
-        let smooth_dt =
-            all_deltas[tail_start..].iter().sum::<f64>() / (all_deltas.len() - tail_start) as f64;
+        let tail_start = self.deltas_scratch.len().saturating_sub(12);
+        let smooth_dt = self.deltas_scratch[tail_start..].iter().sum::<f64>()
+            / (self.deltas_scratch.len() - tail_start) as f64;
         let frametime_ms = (smooth_dt * 1000.0).clamp(0.1, 1000.0) as f32;
 
-        let mut sorted = all_deltas;
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let p99_idx = ((sorted.len() as f64 * 0.99).ceil() as usize)
+        let p99_idx = ((self.deltas_scratch.len() as f64 * 0.99).ceil() as usize)
             .saturating_sub(1)
-            .min(sorted.len() - 1);
-        let p99_dt = sorted[p99_idx];
+            .min(self.deltas_scratch.len() - 1);
+        let (_, &mut p99_dt, _) = self
+            .deltas_scratch
+            .select_nth_unstable_by(p99_idx, |a, b| a.total_cmp(b));
         let one_pct_low_fps = (1.0 / p99_dt).clamp(0.1, fps as f64) as f32;
 
         FpsSnapshot {
@@ -357,21 +413,8 @@ impl FpsTracker {
     }
 }
 
-fn count_since<'a>(q: impl IntoIterator<Item = &'a f64>, cutoff: f64) -> usize {
-    q.into_iter().filter(|&&t| t >= cutoff).count()
-}
-
-fn valid_deltas<'a>(ts: impl IntoIterator<Item = &'a f64>, cap: usize) -> Vec<f64> {
-    let items: Vec<f64> = ts.into_iter().copied().collect();
-    let start = items.len().saturating_sub(cap + 1);
-    let mut deltas = Vec::with_capacity(items.len().saturating_sub(start));
-    for pair in items[start..].windows(2) {
-        let dt = pair[1] - pair[0];
-        if (FpsTracker::MIN_FRAME_DT_SECS..=FpsTracker::MAX_FRAME_DT_SECS).contains(&dt) {
-            deltas.push(dt);
-        }
-    }
-    deltas
+fn count_since(q: &VecDeque<f64>, cutoff: f64) -> usize {
+    q.len() - q.partition_point(|&t| t < cutoff)
 }
 
 /// Bounded time-window ring buffer for overlay metric sparklines.
@@ -413,8 +456,16 @@ impl SparklineRing {
         self.samples.clear();
     }
 
+    pub fn write_values_into(&self, out: &mut Vec<f32>) {
+        out.clear();
+        out.reserve(self.samples.len());
+        out.extend(self.samples.iter().map(|&(_, v)| v));
+    }
+
     pub fn values(&self) -> Vec<f32> {
-        self.samples.iter().map(|&(_, v)| v).collect()
+        let mut out = Vec::with_capacity(self.samples.len());
+        self.write_values_into(&mut out);
+        out
     }
 
     /// Returns `(min_val, max_val)` suitable for scaling a sparkline graph cleanly.
