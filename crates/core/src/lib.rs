@@ -92,9 +92,9 @@ pub fn read_file_to_string_bounded(path: &std::path::Path, max_bytes: u64) -> Re
     let file = std::fs::File::open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(OmvixError::Config(format!(
-            "Expected regular file at {}",
-            path.display()
+        return Err(OmvixError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Expected regular file at {}", path.display()),
         )));
     }
     if meta.len() > max_bytes {

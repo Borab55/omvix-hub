@@ -1156,8 +1156,8 @@ impl AppConfig {
                 load_failed: false,
                 load_error: None,
             },
-            Err(OmvixError::Io(io_err)) => {
-                let err_msg = OmvixError::Io(io_err).to_string();
+            Err(err @ (OmvixError::Io(_) | OmvixError::PermissionDenied(_))) => {
+                let err_msg = err.to_string();
                 ConfigLoadOutcome {
                     config: Self::default(),
                     warnings: vec![format!(
