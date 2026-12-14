@@ -147,10 +147,9 @@ pub fn control_committed(
 
 pub fn default_desktop_or_temp_file(filename: &str) -> std::path::PathBuf {
     #[cfg(windows)]
-    if let Some(desktop) = std::env::var_os("USERPROFILE") {
-        let candidate = std::path::PathBuf::from(desktop).join("Desktop");
-        if candidate.exists() {
-            return candidate.join(filename);
+    if let Some(desktop) = omvix_windows::paths::desktop_dir() {
+        if desktop.exists() {
+            return desktop.join(filename);
         }
     }
     std::env::temp_dir().join(filename)
@@ -169,9 +168,9 @@ pub const REFRESH_OPTIONS_MS: &[(u64, &str)] = &[
 pub fn open_folder_in_explorer(dir: &std::path::Path) {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new(omvix_windows::paths::system_tool("explorer.exe"))
-            .arg(dir)
-            .spawn();
+        if let Err(err) = omvix_windows::paths::open_folder_in_shell(dir) {
+            tracing::warn!(path = %dir.display(), "open_folder_in_shell failed: {err}");
+        }
     }
     #[cfg(not(windows))]
     let _ = dir;
@@ -212,16 +211,12 @@ pub fn default_telemetry_csv_path() -> std::path::PathBuf {
 pub fn show_file_in_folder(path: &std::path::Path) {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         if path.exists() {
-            let safe = path.to_string_lossy().replace('"', "");
-            let _ = std::process::Command::new(omvix_windows::paths::system_tool("explorer.exe"))
-                .raw_arg(format!("/select,\"{safe}\""))
-                .spawn();
+            if let Err(err) = omvix_windows::paths::show_file_in_shell(path) {
+                tracing::warn!(path = %path.display(), "show_file_in_shell failed: {err}");
+            }
         } else if let Some(parent) = path.parent() {
-            let _ = std::process::Command::new(omvix_windows::paths::system_tool("explorer.exe"))
-                .arg(parent)
-                .spawn();
+            open_folder_in_explorer(parent);
         }
     }
     #[cfg(not(windows))]

@@ -8,8 +8,8 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW,
     EndPaint, FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_SINGLELINE,
-    DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    TRANSPARENT as GDI_TRANSPARENT,
+    DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, TRANSPARENT as GDI_TRANSPARENT,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_INFO, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
@@ -17,11 +17,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, KillTimer, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
-    SetTimer, ShowWindow, TranslateMessage, HMENU, HWND_MESSAGE, LWA_ALPHA, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_PAINT, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    GetSystemMetrics, GetWindowLongPtrW, KillTimer, PostQuitMessage, RegisterClassW,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    GWLP_USERDATA, HMENU, HWND_MESSAGE, LWA_ALPHA, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const OSD_CLASS_NAME: &str = "OmvixHubOsdClass";
@@ -136,17 +136,84 @@ pub fn send_windows_toast(title: &str, body: &str, severity: ToastSeverity) {
     });
 }
 
+struct OsdGdiCache {
+    bg_brush: HBRUSH,
+    title_font: HFONT,
+    sub_font: HFONT,
+}
+
+impl OsdGdiCache {
+    fn new() -> Self {
+        let face = HSTRING::from("Segoe UI");
+        unsafe {
+            Self {
+                bg_brush: CreateSolidBrush(COLORREF(rgb_to_colorref([22, 24, 30]))),
+                title_font: CreateFontW(
+                    20,
+                    0,
+                    0,
+                    0,
+                    FW_SEMIBOLD.0 as i32,
+                    0,
+                    0,
+                    0,
+                    u32::from(DEFAULT_CHARSET.0),
+                    u32::from(OUT_DEFAULT_PRECIS.0),
+                    u32::from(CLIP_DEFAULT_PRECIS.0),
+                    u32::from(CLEARTYPE_QUALITY.0),
+                    u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
+                    PCWSTR(face.as_ptr()),
+                ),
+                sub_font: CreateFontW(
+                    15,
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL.0 as i32,
+                    0,
+                    0,
+                    0,
+                    u32::from(DEFAULT_CHARSET.0),
+                    u32::from(OUT_DEFAULT_PRECIS.0),
+                    u32::from(CLIP_DEFAULT_PRECIS.0),
+                    u32::from(CLEARTYPE_QUALITY.0),
+                    u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
+                    PCWSTR(face.as_ptr()),
+                ),
+            }
+        }
+    }
+}
+
+impl Drop for OsdGdiCache {
+    fn drop(&mut self) {
+        unsafe {
+            for h in [self.bg_brush.0, self.title_font.0, self.sub_font.0] {
+                if !h.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(h));
+                }
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn osd_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
         WM_TIMER if wparam.0 == OSD_TIMER_ID => {
             let expired = osd_state()
                 .lock()
-                .map(|s| Instant::now() >= s.expires_at)
+                .map(|mut s| {
+                    let exp = Instant::now() >= s.expires_at;
+                    if exp && s.hwnd_raw == hwnd.0 as isize {
+                        s.hwnd_raw = 0;
+                    }
+                    exp
+                })
                 .unwrap_or(true);
             if expired {
                 unsafe {
@@ -161,19 +228,31 @@ unsafe extern "system" fn osd_wnd_proc(
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
             if !hdc.is_invalid() {
-                let bg_brush = unsafe { CreateSolidBrush(COLORREF(rgb_to_colorref([22, 24, 30]))) };
+                let gdi_ptr =
+                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const OsdGdiCache;
+                let bg_brush = unsafe { gdi_ptr.as_ref() }
+                    .map(|g| g.bg_brush)
+                    .filter(|b| !b.is_invalid());
                 let full_rect = RECT {
                     left: 0,
                     top: 0,
                     right: OSD_WIDTH,
                     bottom: OSD_HEIGHT,
                 };
-                unsafe {
-                    let _ = FillRect(hdc, &full_rect, bg_brush);
-                    let _ = DeleteObject(bg_brush);
+                if let Some(brush) = bg_brush {
+                    unsafe {
+                        let _ = FillRect(hdc, &full_rect, brush);
+                    }
+                } else {
+                    let temp_bg =
+                        unsafe { CreateSolidBrush(COLORREF(rgb_to_colorref([22, 24, 30]))) };
+                    unsafe {
+                        let _ = FillRect(hdc, &full_rect, temp_bg);
+                        let _ = DeleteObject(HGDIOBJ(temp_bg.0));
+                    }
                 }
 
-                if let Some(st) = snapshot {
+                if let (Some(st), Some(gdi)) = (snapshot, unsafe { gdi_ptr.as_ref() }) {
                     let accent_brush =
                         unsafe { CreateSolidBrush(COLORREF(rgb_to_colorref(st.accent_rgb))) };
                     let strip_rect = RECT {
@@ -184,49 +263,11 @@ unsafe extern "system" fn osd_wnd_proc(
                     };
                     unsafe {
                         let _ = FillRect(hdc, &strip_rect, accent_brush);
-                        let _ = DeleteObject(accent_brush);
+                        let _ = DeleteObject(HGDIOBJ(accent_brush.0));
                         let _ = SetBkMode(hdc, GDI_TRANSPARENT);
                     }
 
-                    let face = HSTRING::from("Segoe UI");
-                    let title_font = unsafe {
-                        CreateFontW(
-                            20,
-                            0,
-                            0,
-                            0,
-                            FW_SEMIBOLD.0 as i32,
-                            0,
-                            0,
-                            0,
-                            u32::from(DEFAULT_CHARSET.0),
-                            u32::from(OUT_DEFAULT_PRECIS.0),
-                            u32::from(CLIP_DEFAULT_PRECIS.0),
-                            u32::from(CLEARTYPE_QUALITY.0),
-                            u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
-                            PCWSTR(face.as_ptr()),
-                        )
-                    };
-                    let sub_font = unsafe {
-                        CreateFontW(
-                            15,
-                            0,
-                            0,
-                            0,
-                            FW_NORMAL.0 as i32,
-                            0,
-                            0,
-                            0,
-                            u32::from(DEFAULT_CHARSET.0),
-                            u32::from(OUT_DEFAULT_PRECIS.0),
-                            u32::from(CLIP_DEFAULT_PRECIS.0),
-                            u32::from(CLEARTYPE_QUALITY.0),
-                            u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
-                            PCWSTR(face.as_ptr()),
-                        )
-                    };
-
-                    let old_font = unsafe { SelectObject(hdc, title_font) };
+                    let old_font = unsafe { SelectObject(hdc, HGDIOBJ(gdi.title_font.0)) };
                     let mut title_rect = RECT {
                         left: 18,
                         top: 12,
@@ -245,7 +286,7 @@ unsafe extern "system" fn osd_wnd_proc(
                     }
 
                     unsafe {
-                        let _ = SelectObject(hdc, sub_font);
+                        let _ = SelectObject(hdc, HGDIOBJ(gdi.sub_font.0));
                         let _ = SetTextColor(hdc, COLORREF(rgb_to_colorref([176, 184, 198])));
                     }
                     let mut sub_rect = RECT {
@@ -263,8 +304,6 @@ unsafe extern "system" fn osd_wnd_proc(
                             DT_LEFT | DT_SINGLELINE | DT_VCENTER,
                         );
                         let _ = SelectObject(hdc, old_font);
-                        let _ = DeleteObject(title_font);
-                        let _ = DeleteObject(sub_font);
                     }
                 }
 
@@ -275,6 +314,12 @@ unsafe extern "system" fn osd_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let gdi_ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut OsdGdiCache;
+            if !gdi_ptr.is_null() {
+                unsafe {
+                    drop(Box::from_raw(gdi_ptr));
+                }
+            }
             if let Ok(mut st) = osd_state().lock() {
                 if st.hwnd_raw == hwnd.0 as isize {
                     st.hwnd_raw = 0;
@@ -285,7 +330,8 @@ unsafe extern "system" fn osd_wnd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
+    }))
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
 }
 
 /// Displays a brief translucent click-through OSD badge in the lower screen area.
@@ -371,7 +417,9 @@ pub fn show_mode_osd(title: &str, subtitle: &str, accent_rgb: [u8; 3]) {
             return;
         };
 
+        let gdi_ptr = Box::into_raw(Box::new(OsdGdiCache::new()));
         unsafe {
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, gdi_ptr as isize);
             let rgn = CreateRoundRectRgn(0, 0, OSD_WIDTH + 1, OSD_HEIGHT + 1, 20, 20);
             if !rgn.is_invalid() && SetWindowRgn(hwnd, rgn, true) == 0 {
                 let _ = DeleteObject(rgn);

@@ -28,7 +28,7 @@ pub struct CockpitActions {
     pub quit_app: bool,
 }
 
-fn perf_mode_name(i18n: &I18n, mode: PerformanceMode) -> String {
+fn perf_mode_name(i18n: &I18n, mode: PerformanceMode) -> &str {
     match mode {
         PerformanceMode::Quiet => i18n.t("thermal.mode_quiet"),
         PerformanceMode::Balanced => i18n.t("thermal.mode_balanced"),
@@ -36,7 +36,7 @@ fn perf_mode_name(i18n: &I18n, mode: PerformanceMode) -> String {
     }
 }
 
-fn fan_mode_name(i18n: &I18n, mode: FanMode) -> String {
+fn fan_mode_name(i18n: &I18n, mode: FanMode) -> &str {
     match mode {
         FanMode::Auto => i18n.t("cockpit.fan_auto"),
         FanMode::Max => i18n.t("cockpit.fan_max"),
@@ -122,10 +122,10 @@ pub fn render(
                 status_badge(ui, "MAX FAN", err_c);
             }
             if st.sensor_loss_active {
-                status_badge(ui, &i18n.t("cockpit.sensor_loss_badge"), err_c);
+                status_badge(ui, i18n.t("cockpit.sensor_loss_badge"), err_c);
             }
             if st.safe_mode.is_some() {
-                status_badge(ui, &i18n.t("safe_mode.badge"), warn_c);
+                status_badge(ui, i18n.t("safe_mode.badge"), warn_c);
             }
             let available_ver = match &st.update_status {
                 UpdateUiStatus::UpdateAvailable(rel) => Some(rel.version.as_str()),
@@ -192,7 +192,7 @@ pub fn render(
             };
             ui.weak(RichText::new(i18n.t(reason_key)).size(10.5));
             ui.horizontal_wrapped(|ui| {
-                if pill_button(ui, &i18n.t("safe_mode.exit_btn"), false, t).clicked() {
+                if pill_button(ui, i18n.t("safe_mode.exit_btn"), false, t).clicked() {
                     on_cmd(WorkerCommand::ExitSafeMode);
                 }
                 if ui.small_button(i18n.t("safe_mode.open_settings")).clicked() {
@@ -244,10 +244,10 @@ pub fn render(
             );
             ui.weak(RichText::new(i18n.t("board.experimental_desc")).size(10.5));
             ui.horizontal_wrapped(|ui| {
-                if pill_button(ui, &i18n.t("board.approve_experimental"), false, t).clicked() {
+                if pill_button(ui, i18n.t("board.approve_experimental"), false, t).clicked() {
                     cfg.general.experimental_board_id = Some(st.board_id.clone());
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                 }
                 if ui.small_button(i18n.t("board.view_probes")).clicked() {
                     actions.open_extra_subtab = Some(ExtraSubTab::Diagnostics);
@@ -355,14 +355,14 @@ pub fn render(
                             && fans_power_tab == FansPowerSubTab::Cpu;
                         let cpu_tip = i18n.t_fmt(
                             "cockpit.open_detail_tooltip",
-                            &[("section", &i18n.t("drawer.sub_cpu"))],
+                            &[("section", i18n.t("drawer.sub_cpu"))],
                         );
                         if detail_dial_button(ui, cpu_open, &cpu_tip, t).clicked() {
                             actions.open_fans_power_subtab = Some(FansPowerSubTab::Cpu);
                         }
                         if compact_toggle_pill(
                             ui,
-                            &i18n.t("profiles.cockpit_auto_badge"),
+                            i18n.t("profiles.cockpit_auto_badge"),
                             cfg.auto_profile.enabled,
                             t,
                         )
@@ -371,7 +371,7 @@ pub fn render(
                         {
                             cfg.auto_profile.enabled = !cfg.auto_profile.enabled;
                             on_save();
-                            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                            on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                             if cfg.auto_profile.enabled {
                                 on_cmd(WorkerCommand::ApplyAutoProfileNow);
                             }
@@ -423,7 +423,7 @@ pub fn render(
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for (mode, icon, label, border_c) in items {
                         let selected = effective_perf == mode;
-                        if mode_tile_button(ui, icon, &label, selected, Some(border_c), w, 46.0, t)
+                        if mode_tile_button(ui, icon, label, selected, Some(border_c), w, 46.0, t)
                             .clicked()
                         {
                             on_cmd(WorkerCommand::SetPerformanceMode(mode));
@@ -460,14 +460,14 @@ pub fn render(
                             GpuMode::Hybrid => i18n.t("tuning.gpu_hybrid_short"),
                             GpuMode::Discrete => i18n.t("tuning.gpu_discrete_short"),
                             GpuMode::Optimus => i18n.t("tuning.gpu_optimus_short"),
-                            GpuMode::Unknown => String::new(),
+                            GpuMode::Unknown => "",
                         };
                         let mux_clr = if gpu_m == GpuMode::Discrete {
                             warn_c
                         } else {
                             muted_c
                         };
-                        if clickable_status_badge(ui, &mux_lbl, mux_clr).clicked() {
+                        if clickable_status_badge(ui, mux_lbl, mux_clr).clicked() {
                             actions.open_fans_power_subtab = Some(FansPowerSubTab::Gpu);
                         }
                     }
@@ -478,7 +478,7 @@ pub fn render(
                             && fans_power_tab == FansPowerSubTab::Gpu;
                         let gpu_tip = i18n.t_fmt(
                             "cockpit.open_detail_tooltip",
-                            &[("section", &i18n.t("drawer.sub_gpu"))],
+                            &[("section", i18n.t("drawer.sub_gpu"))],
                         );
                         if detail_dial_button(ui, gpu_open, &gpu_tip, t).clicked() {
                             actions.open_fans_power_subtab = Some(FansPowerSubTab::Gpu);
@@ -549,7 +549,7 @@ pub fn render(
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for (mode, icon, label, border_c) in items {
                         let selected = effective_cpu_fan == mode && effective_gpu_fan == mode;
-                        if mode_tile_button(ui, icon, &label, selected, Some(border_c), w, 46.0, t)
+                        if mode_tile_button(ui, icon, label, selected, Some(border_c), w, 46.0, t)
                             .clicked()
                         {
                             let cpu_pct = cfg.thermal_fan.manual_speed_pct;
@@ -641,7 +641,7 @@ pub fn render(
                 ui.horizontal(|ui| {
                     let disp_title = match &st.display_mode {
                         Some(d) => format!("{}: {} Hz", i18n.t("home.quick_display"), d.current_hz),
-                        None => i18n.t("home.quick_display"),
+                        None => i18n.t("home.quick_display").to_string(),
                     };
                     section_title(ui, disp_title, t);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -649,7 +649,7 @@ pub fn render(
                             && extra_tab == ExtraSubTab::LightingDisplay;
                         let disp_tip = i18n.t_fmt(
                             "cockpit.open_detail_tooltip",
-                            &[("section", &i18n.t("drawer.sub_lighting_display"))],
+                            &[("section", i18n.t("drawer.sub_lighting_display"))],
                         );
                         if detail_dial_button(ui, disp_open, &disp_tip, t).clicked() {
                             actions.open_extra_subtab = Some(ExtraSubTab::LightingDisplay);
@@ -717,7 +717,7 @@ pub fn render(
                         let bat_open = open_drawer == Some(Drawer::Battery);
                         let bat_tip = i18n.t_fmt(
                             "cockpit.open_detail_tooltip",
-                            &[("section", &i18n.t("nav.battery"))],
+                            &[("section", i18n.t("nav.battery"))],
                         );
                         if detail_dial_button(ui, bat_open, &bat_tip, t).clicked() {
                             actions.open_drawer_exact = Some(Drawer::Battery);
@@ -726,7 +726,7 @@ pub fn render(
                             let src = match st.telemetry.ac_connected {
                                 Some(true) => i18n.t("dashboard.power_source_ac"),
                                 Some(false) => i18n.t("dashboard.power_source_dc"),
-                                None => String::new(),
+                                None => "",
                             };
                             let bat_live = if src.is_empty() {
                                 format!("{pct}%")
@@ -760,7 +760,7 @@ pub fn render(
                         }
                     }
                     let t_label = i18n.t("cockpit.travel_short");
-                    if tile_button(ui, &t_label, travel_active, pw, 25.0, t)
+                    if tile_button(ui, t_label, travel_active, pw, 25.0, t)
                         .on_hover_text(i18n.t("cockpit.travel_short_tooltip"))
                         .clicked()
                     {
@@ -795,7 +795,7 @@ pub fn render(
                                 &label,
                                 selected,
                                 Some(&tip),
-                                &del_tip,
+                                del_tip,
                                 t,
                             ) {
                                 SavedChipAction::Apply => apply_custom = Some(custom.clone()),
@@ -815,7 +815,7 @@ pub fn render(
                             cfg.battery.active_profile_id = None;
                         }
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     }
                 }
             });
@@ -830,9 +830,9 @@ pub fn render(
                     let mut next_enabled = cfg.lighting.enabled;
                     if section_toggle_button(
                         ui,
-                        &i18n.t("home.quick_keyboard"),
+                        i18n.t("home.quick_keyboard"),
                         &mut next_enabled,
-                        &i18n.t("common.enabled"),
+                        i18n.t("common.enabled"),
                         t,
                     )
                     .changed()
@@ -847,7 +847,7 @@ pub fn render(
                             && extra_tab == ExtraSubTab::LightingDisplay;
                         let light_tip = i18n.t_fmt(
                             "cockpit.open_detail_tooltip",
-                            &[("section", &i18n.t("drawer.sub_lighting_display"))],
+                            &[("section", i18n.t("drawer.sub_lighting_display"))],
                         );
                         if detail_dial_button(ui, light_open, &light_tip, t).clicked() {
                             actions.open_extra_subtab = Some(ExtraSubTab::LightingDisplay);
@@ -905,7 +905,7 @@ pub fn render(
                                 &custom.zones,
                                 selected,
                                 four_zone,
-                                &del_tip,
+                                del_tip,
                                 t,
                             ) {
                                 SavedChipAction::Apply => apply_prof = Some(custom.clone()),
@@ -924,7 +924,7 @@ pub fn render(
                                 cfg.lighting.active_profile_id = None;
                             }
                             on_save();
-                            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                            on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                         }
                     }
                 });
@@ -973,20 +973,14 @@ pub fn render(
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if footer_text_button(
-                    ui,
-                    &i18n.t("cockpit.quit"),
-                    FOOTER_FONT_SIZE,
-                    muted_c,
-                    err_c,
-                )
-                .clicked()
+                if footer_text_button(ui, i18n.t("cockpit.quit"), FOOTER_FONT_SIZE, muted_c, err_c)
+                    .clicked()
                 {
                     actions.quit_app = true;
                 }
                 if footer_text_button(
                     ui,
-                    &i18n.t("cockpit.hide_to_tray"),
+                    i18n.t("cockpit.hide_to_tray"),
                     FOOTER_FONT_SIZE,
                     muted_c,
                     accent,
@@ -1000,14 +994,14 @@ pub fn render(
                     let tip = i18n.t_fmt(
                         "history.undo_latest_tooltip",
                         &[
-                            ("domain", &domain_lbl),
+                            ("domain", domain_lbl),
                             ("old", &latest.old_summary),
                             ("new", &latest.new_summary),
                         ],
                     );
                     if undo_text_button(
                         ui,
-                        &i18n.t("history.undo_short"),
+                        i18n.t("history.undo_short"),
                         FOOTER_FONT_SIZE,
                         muted_c,
                         t,
@@ -1034,7 +1028,7 @@ pub fn render(
             ui.spacing_mut().item_spacing.x = 5.0;
             for (d, label) in drawers {
                 let selected = open_drawer == Some(d);
-                if tile_button(ui, &label, selected, dw, 28.0, t).clicked() {
+                if tile_button(ui, label, selected, dw, 28.0, t).clicked() {
                     actions.toggle_drawer = Some(d);
                 }
             }

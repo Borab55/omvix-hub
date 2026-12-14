@@ -1,12 +1,54 @@
 use omvix_core::{OmvixError, Result, WindowsPowerOverlay};
-use windows::core::{s, w, GUID, PCSTR};
-use windows::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE};
+use std::sync::OnceLock;
+use windows::core::{s, w, GUID};
+use windows::Win32::Foundation::{HANDLE, HMODULE};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 
 type PowerSetActiveOverlaySchemeFn = unsafe extern "system" fn(*const GUID) -> u32;
 type PowerGetActualOverlaySchemeFn = unsafe extern "system" fn(*mut GUID) -> u32;
+
+struct CachedPowrProf {
+    _module: HMODULE,
+    set_overlay: Option<PowerSetActiveOverlaySchemeFn>,
+    get_overlay: Option<PowerGetActualOverlaySchemeFn>,
+}
+
+// HMODULE remains loaded in SYSTEM32 for process lifetime; resolved exports are thread-safe.
+unsafe impl Send for CachedPowrProf {}
+unsafe impl Sync for CachedPowrProf {}
+
+static POWRPROF_CACHE: OnceLock<std::result::Result<CachedPowrProf, String>> = OnceLock::new();
+
+fn cached_powrprof() -> Result<&'static CachedPowrProf> {
+    POWRPROF_CACHE
+        .get_or_init(|| {
+            let module = unsafe {
+                LoadLibraryExW(
+                    w!("powrprof.dll"),
+                    HANDLE::default(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            }
+            .map_err(|e| format!("LoadLibraryExW(powrprof.dll): {e}"))?;
+            let set_overlay = unsafe {
+                GetProcAddress(module, s!("PowerSetActiveOverlayScheme"))
+                    .map(|p| std::mem::transmute::<_, PowerSetActiveOverlaySchemeFn>(p))
+            };
+            let get_overlay = unsafe {
+                GetProcAddress(module, s!("PowerGetActualOverlayScheme"))
+                    .map(|p| std::mem::transmute::<_, PowerGetActualOverlaySchemeFn>(p))
+            };
+            Ok(CachedPowrProf {
+                _module: module,
+                set_overlay,
+                get_overlay,
+            })
+        })
+        .as_ref()
+        .map_err(|msg| OmvixError::UnsupportedHardware(msg.clone()))
+}
 
 pub fn guid_for_overlay(overlay: WindowsPowerOverlay) -> GUID {
     GUID::from_u128(overlay.guid_u128())
@@ -24,45 +66,13 @@ pub fn overlay_from_guid(guid: GUID) -> Option<WindowsPowerOverlay> {
     }
 }
 
-struct PowrProfHandle {
-    module: HMODULE,
-}
-
-impl Drop for PowrProfHandle {
-    fn drop(&mut self) {
-        if !self.module.is_invalid() {
-            unsafe {
-                let _ = FreeLibrary(self.module);
-            }
-        }
-    }
-}
-
-unsafe fn acquire_powrprof() -> Result<PowrProfHandle> {
-    let module = unsafe {
-        LoadLibraryExW(
-            w!("powrprof.dll"),
-            HANDLE::default(),
-            LOAD_LIBRARY_SEARCH_SYSTEM32,
-        )
-    }
-    .map_err(|e| OmvixError::UnsupportedHardware(format!("LoadLibraryExW(powrprof.dll): {e}")))?;
-    Ok(PowrProfHandle { module })
-}
-
-unsafe fn resolve_proc(module: HMODULE, name: PCSTR) -> Option<*const ()> {
-    unsafe { GetProcAddress(module, name) }.map(|p| p as *const ())
-}
-
 pub fn set_windows_power_overlay(overlay: WindowsPowerOverlay) -> Result<()> {
-    let handle = unsafe { acquire_powrprof()? };
-    let proc_ptr = unsafe { resolve_proc(handle.module, s!("PowerSetActiveOverlayScheme")) }
-        .ok_or_else(|| {
-            OmvixError::UnsupportedHardware(
-                "PowerSetActiveOverlayScheme not exported by powrprof.dll".to_string(),
-            )
-        })?;
-    let func: PowerSetActiveOverlaySchemeFn = unsafe { std::mem::transmute(proc_ptr) };
+    let cache = cached_powrprof()?;
+    let func = cache.set_overlay.ok_or_else(|| {
+        OmvixError::UnsupportedHardware(
+            "PowerSetActiveOverlayScheme not exported by powrprof.dll".to_string(),
+        )
+    })?;
     let guid = guid_for_overlay(overlay);
     let rc = unsafe { func(&guid) };
     if rc == 0 {
@@ -76,9 +86,8 @@ pub fn set_windows_power_overlay(overlay: WindowsPowerOverlay) -> Result<()> {
 }
 
 pub fn read_windows_power_overlay() -> Option<WindowsPowerOverlay> {
-    let handle = unsafe { acquire_powrprof() }.ok()?;
-    let proc_ptr = unsafe { resolve_proc(handle.module, s!("PowerGetActualOverlayScheme")) }?;
-    let func: PowerGetActualOverlaySchemeFn = unsafe { std::mem::transmute(proc_ptr) };
+    let cache = cached_powrprof().ok()?;
+    let func = cache.get_overlay?;
     let mut guid = GUID::zeroed();
     let rc = unsafe { func(&mut guid) };
     if rc == 0 {

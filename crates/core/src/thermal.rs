@@ -244,7 +244,11 @@ impl CurveSmoother {
             self.ema_temp_c = Some(raw);
             return self.ema_temp_c;
         };
-        let dt = dt_secs.clamp(CURVE_DT_MIN_SECS, CURVE_DT_MAX_SECS);
+        let dt = if dt_secs.is_finite() {
+            dt_secs.clamp(CURVE_DT_MIN_SECS, CURVE_DT_MAX_SECS)
+        } else {
+            CURVE_DT_MIN_SECS
+        };
         let tau = self.select_tau_secs(raw, prev_ema, cpu_power_w, chassis_temp_c, gpu_sleeping);
         let alpha = 1.0 - (-dt / tau).exp();
         let next = prev_ema + alpha * (raw - prev_ema);
@@ -312,7 +316,11 @@ impl CurveSmoother {
             }
         };
 
-        let step_dt = step_dt_secs.clamp(0.5, 5.0);
+        let step_dt = if step_dt_secs.is_finite() {
+            step_dt_secs.clamp(0.5, 5.0)
+        } else {
+            2.0
+        };
         if !self.seeded {
             self.current_speed_pct = desired_target;
             self.seeded = true;
@@ -748,25 +756,19 @@ impl ThermalSafetyGuard {
             low_rpm_req_secs,
         );
 
-        let trigger_reason = if cpu_sustained {
-            Some(format!(
-                "CPU >= {cpu_thresh:.0}°C for {}s",
-                sustain.round() as u32
-            ))
-        } else if gpu_sustained {
-            Some(format!("GPU >= {gpu_thresh:.0}°C for 5s"))
-        } else if chassis_sustained {
-            Some(format!("Chassis >= {chassis_thresh:.0}°C for 5s"))
-        } else if low_rpm_sustained {
-            Some("Fan < 1800 RPM under thermal load".to_string())
-        } else {
-            None
-        };
-
-        if let Some(reason) = trigger_reason {
+        if cpu_sustained || gpu_sustained || chassis_sustained || low_rpm_sustained {
             self.cooled_since_secs = None;
             if !self.active {
                 self.active = true;
+                let reason = if cpu_sustained {
+                    format!("CPU >= {cpu_thresh:.0}°C for {}s", sustain.round() as u32)
+                } else if gpu_sustained {
+                    format!("GPU >= {gpu_thresh:.0}°C for 5s")
+                } else if chassis_sustained {
+                    format!("Chassis >= {chassis_thresh:.0}°C for 5s")
+                } else {
+                    "Fan < 1800 RPM under thermal load".to_string()
+                };
                 return ThermalGuardDecision::EngageEmergencyMax(reason);
             }
             return ThermalGuardDecision::NoChange;
@@ -903,36 +905,31 @@ impl GuardMaxRetryController {
             GuardRetryPhase::VerifyingRpm {
                 verify_deadline_secs,
             } => {
-                // Verify each physical fan channel individually so a stalled second fan cannot
-                // hide behind another channel hitting full RPM, while ignoring phantom channels
-                // whose reported capability max RPM is 0 (e.g. single-fan Victus slot #2).
-                let active_channels: Vec<usize> = if current_rpms.is_empty() {
-                    Vec::new()
-                } else {
-                    let non_phantom: Vec<usize> = (0..current_rpms.len())
-                        .filter(|&i| fan_max_rpms.get(i).copied() != Some(0))
-                        .collect();
-                    if non_phantom.is_empty() {
-                        vec![0]
-                    } else {
-                        non_phantom
-                    }
+                let has_non_phantom =
+                    (0..current_rpms.len()).any(|i| fan_max_rpms.get(i).copied() != Some(0));
+
+                let verify_channel = |i: usize| -> bool {
+                    let cur = current_rpms[i];
+                    let baseline = self.baseline_rpms.get(i).copied().unwrap_or(0);
+                    let target_floor = fan_max_rpms
+                        .get(i)
+                        .copied()
+                        .filter(|&m| m > 0)
+                        .map(|m| m.saturating_mul(55) / 100)
+                        .unwrap_or(2800)
+                        .max(2400);
+                    cur >= MIN_GUARD_FAN_RPM
+                        && (cur >= baseline.saturating_add(400) || cur >= target_floor)
                 };
 
-                let all_channels_verified = !active_channels.is_empty()
-                    && active_channels.iter().all(|&i| {
-                        let cur = current_rpms[i];
-                        let baseline = self.baseline_rpms.get(i).copied().unwrap_or(0);
-                        let target_floor = fan_max_rpms
-                            .get(i)
-                            .copied()
-                            .filter(|&m| m > 0)
-                            .map(|m| m.saturating_mul(55) / 100)
-                            .unwrap_or(2800)
-                            .max(2400);
-                        cur >= MIN_GUARD_FAN_RPM
-                            && (cur >= baseline.saturating_add(400) || cur >= target_floor)
-                    });
+                let all_channels_verified = !current_rpms.is_empty()
+                    && if has_non_phantom {
+                        (0..current_rpms.len())
+                            .filter(|&i| fan_max_rpms.get(i).copied() != Some(0))
+                            .all(verify_channel)
+                    } else {
+                        verify_channel(0)
+                    };
 
                 if all_channels_verified {
                     self.phase = GuardRetryPhase::Verified;

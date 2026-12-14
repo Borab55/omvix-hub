@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 const EN_JSON: &str = include_str!("../../../locales/en.json");
 const TR_JSON: &str = include_str!("../../../locales/tr.json");
@@ -12,8 +12,9 @@ pub struct LanguageInfo {
 /// Lightweight JSON-backed localization engine with fallback to English and key name.
 #[derive(Debug, Clone)]
 pub struct I18n {
-    active_lang: String,
-    catalogs: BTreeMap<String, HashMap<String, String>>,
+    active_is_tr: bool,
+    en: HashMap<String, String>,
+    tr: HashMap<String, String>,
 }
 
 impl Default for I18n {
@@ -24,68 +25,86 @@ impl Default for I18n {
 
 impl I18n {
     pub fn new(initial_lang: &str) -> Self {
-        let mut catalogs = BTreeMap::new();
-        if let Ok(en_map) = serde_json::from_str::<HashMap<String, String>>(EN_JSON) {
-            catalogs.insert("en".to_string(), en_map);
-        }
-        if let Ok(tr_map) = serde_json::from_str::<HashMap<String, String>>(TR_JSON) {
-            catalogs.insert("tr".to_string(), tr_map);
-        }
+        let en = serde_json::from_str::<HashMap<String, String>>(EN_JSON).unwrap_or_default();
+        let tr = serde_json::from_str::<HashMap<String, String>>(TR_JSON).unwrap_or_default();
 
         let mut instance = Self {
-            active_lang: "en".to_string(),
-            catalogs,
+            active_is_tr: false,
+            en,
+            tr,
         };
         instance.set_language(initial_lang);
         instance
     }
 
     pub fn active_language(&self) -> &str {
-        &self.active_lang
+        if self.active_is_tr && !self.tr.is_empty() {
+            "tr"
+        } else {
+            "en"
+        }
     }
 
     pub fn set_language(&mut self, code: &str) {
-        let normalized = code.trim().to_lowercase();
-        if self.catalogs.contains_key(&normalized) {
-            self.active_lang = normalized;
-        } else {
-            self.active_lang = "en".to_string();
-        }
+        self.active_is_tr = code.trim().eq_ignore_ascii_case("tr") && !self.tr.is_empty();
     }
 
     pub fn available_languages(&self) -> Vec<LanguageInfo> {
-        self.catalogs
-            .keys()
-            .map(|code| LanguageInfo {
-                code: code.clone(),
-                display_name: match code.as_str() {
-                    "en" => "English".to_string(),
-                    "tr" => "Türkçe".to_string(),
-                    other => other.to_uppercase(),
-                },
-            })
-            .collect()
+        let mut langs = Vec::with_capacity(2);
+        if !self.en.is_empty() {
+            langs.push(LanguageInfo {
+                code: "en".to_string(),
+                display_name: "English".to_string(),
+            });
+        }
+        if !self.tr.is_empty() {
+            langs.push(LanguageInfo {
+                code: "tr".to_string(),
+                display_name: "Türkçe".to_string(),
+            });
+        }
+        langs
     }
 
-    pub fn t(&self, key: &str) -> String {
-        if let Some(active) = self.catalogs.get(&self.active_lang) {
-            if let Some(val) = active.get(key) {
-                return val.clone();
+    pub fn t<'a>(&'a self, key: &'a str) -> &'a str {
+        if self.active_is_tr {
+            if let Some(val) = self.tr.get(key) {
+                return val.as_str();
             }
         }
-        if let Some(en) = self.catalogs.get("en") {
-            if let Some(val) = en.get(key) {
-                return val.clone();
-            }
+        if let Some(val) = self.en.get(key) {
+            return val.as_str();
         }
-        key.to_string()
+        key
     }
 
     pub fn t_fmt(&self, key: &str, vars: &[(&str, &str)]) -> String {
-        let mut out = self.t(key);
-        for (name, value) in vars {
-            out = out.replace(&format!("{{{name}}}"), value);
+        let tmpl = self.t(key);
+        if vars.is_empty() || !tmpl.contains('{') {
+            return tmpl.to_string();
         }
+        let mut out = String::with_capacity(tmpl.len() + vars.len() * 8);
+        let mut rest = tmpl;
+        while let Some(open_idx) = rest.find('{') {
+            out.push_str(&rest[..open_idx]);
+            let after_open = &rest[open_idx + 1..];
+            if let Some(close_rel) = after_open.find('}') {
+                let token = &after_open[..close_rel];
+                if let Some(&(_, value)) = vars.iter().find(|&&(name, _)| name == token) {
+                    out.push_str(value);
+                } else {
+                    out.push('{');
+                    out.push_str(token);
+                    out.push('}');
+                }
+                rest = &after_open[close_rel + 1..];
+            } else {
+                out.push('{');
+                rest = after_open;
+                break;
+            }
+        }
+        out.push_str(rest);
         out
     }
 }

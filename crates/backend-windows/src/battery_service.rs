@@ -1,8 +1,8 @@
 use crate::battery::WindowsBatteryBackend;
 use crate::paths;
 use crate::security_fs::{
-    ensure_secure_program_data_dir, is_reparse_point, open_log_no_reparse, same_file,
-    schedule_delete_on_reboot,
+    ensure_secure_program_data_dir, has_reparse_ancestor, is_reparse_point, open_log_no_reparse,
+    same_file, schedule_delete_on_reboot,
 };
 use crate::system_info::is_process_elevated;
 use crate::wmi_bios::HpWmiBios;
@@ -150,19 +150,48 @@ impl BatteryServiceConfig {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let raw = fs::read_to_string(path)?;
+        if is_reparse_point(path) || has_reparse_ancestor(path) {
+            return Err(OmvixError::PermissionDenied(format!(
+                "Refusing to read battery service config through reparse point: {}",
+                path.display()
+            )));
+        }
+        let raw = omvix_core::read_file_to_string_bounded(path, 256 * 1024)?;
         toml::from_str(&raw).map_err(|e| OmvixError::Config(e.to_string()))
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
         let raw = toml::to_string_pretty(self).map_err(|e| OmvixError::Config(e.to_string()))?;
-        if path.exists() && fs::read_to_string(path).ok().as_deref() == Some(raw.as_str()) {
+        if is_reparse_point(path) || has_reparse_ancestor(path) {
+            return Err(OmvixError::PermissionDenied(format!(
+                "Refusing to write battery service config to reparse point: {}",
+                path.display()
+            )));
+        }
+        if fs::metadata(path).is_ok_and(|m| m.len() == raw.len() as u64)
+            && omvix_core::read_file_to_string_bounded(path, 256 * 1024)
+                .ok()
+                .as_deref()
+                == Some(raw.as_str())
+        {
             return Ok(());
         }
         if let Some(parent) = path.parent() {
+            if is_reparse_point(parent) || has_reparse_ancestor(parent) {
+                return Err(OmvixError::PermissionDenied(format!(
+                    "Refusing to create battery service config inside reparse point: {}",
+                    parent.display()
+                )));
+            }
             fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension("toml.tmp");
+        if is_reparse_point(&tmp) {
+            return Err(OmvixError::PermissionDenied(format!(
+                "Refusing to write temp config over reparse point: {}",
+                tmp.display()
+            )));
+        }
         fs::write(&tmp, raw)?;
         if let Err(err) = while_in_use(|| fs::rename(&tmp, path)) {
             let _ = fs::remove_file(&tmp);
@@ -224,10 +253,42 @@ pub fn evaluate_service_tick(
     (target, travel_changed)
 }
 
+/// Returns `true` when `OmvixBatteryService` is currently running, using only a fast SCM
+/// status query (skips config/path probes for hot worker polling loops).
+pub fn is_service_running_fast() -> bool {
+    let Ok(scm_raw) =
+        (unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) })
+    else {
+        return false;
+    };
+    let scm = ScHandleGuard(scm_raw);
+    let svc_name = HSTRING::from(SERVICE_NAME);
+    let Ok(svc_raw) =
+        (unsafe { OpenServiceW(scm.0, PCWSTR(svc_name.as_ptr()), SERVICE_QUERY_STATUS) })
+    else {
+        return false;
+    };
+    let svc = ScHandleGuard(svc_raw);
+    let mut status = SERVICE_STATUS::default();
+    if unsafe { QueryServiceStatus(svc.0, &mut status) }.is_err() {
+        return false;
+    }
+    status.dwCurrentState.0 == SERVICE_RUNNING.0
+}
+
+/// Returns the modification timestamp of `battery-service.toml` for mtime-gated polling.
+pub fn config_file_mtime() -> Option<std::time::SystemTime> {
+    let path = config_file_path();
+    if is_reparse_point(&path) {
+        return None;
+    }
+    fs::metadata(&path).and_then(|m| m.modified()).ok()
+}
+
 /// Reads the persisted `battery-service.toml` if present and not a reparse point.
 pub fn read_service_config() -> Option<BatteryServiceConfig> {
     let path = config_file_path();
-    if is_reparse_point(&path) || !path.is_file() {
+    if is_reparse_point(&path) || has_reparse_ancestor(&path) || !path.is_file() {
         return None;
     }
     BatteryServiceConfig::load_from_path(&path).ok()
@@ -433,7 +494,7 @@ pub fn install_or_update_service(cfg: &BatteryConfig) -> Result<String> {
     require_admin("install or update OmvixBatteryService")?;
 
     let i_dir = paths::install_dir();
-    if is_reparse_point(&i_dir) {
+    if is_reparse_point(&i_dir) || has_reparse_ancestor(&i_dir) {
         return Err(OmvixError::PermissionDenied(format!(
             "Refusing to install service into reparse point {}",
             i_dir.display()
@@ -441,11 +502,23 @@ pub fn install_or_update_service(cfg: &BatteryConfig) -> Result<String> {
     }
     let d_dir = paths::omvix_program_data_dir();
     let target_exe = paths::installed_service_exe();
+    if is_reparse_point(&target_exe) {
+        return Err(OmvixError::PermissionDenied(format!(
+            "Refusing to overwrite reparse point service binary {}",
+            target_exe.display()
+        )));
+    }
     fs::create_dir_all(&i_dir)?;
     ensure_secure_program_data_dir(&d_dir)?;
     BatteryServiceConfig::from(cfg).save_to_path(&config_file_path())?;
 
     let current_exe = std::env::current_exe()?;
+    if is_reparse_point(&current_exe) || has_reparse_ancestor(&current_exe) {
+        return Err(OmvixError::PermissionDenied(format!(
+            "Refusing to install service from reparse point path {}",
+            current_exe.display()
+        )));
+    }
 
     let scm_raw = unsafe {
         OpenSCManagerW(
@@ -582,11 +655,10 @@ pub fn restart_service() -> Result<String> {
     Ok("OmvixBatteryService restarted".to_string())
 }
 
-/// Stops and deletes `OmvixBatteryService` from SCM, restores `0x2B Auto`, and removes all files & folders
-/// under `C:\Program Files\OmvixHub` and `C:\ProgramData\OmvixHub` with zero leftover traces.
-pub fn uninstall_service_zero_trace() -> Result<String> {
-    require_admin("uninstall OmvixBatteryService")?;
-
+/// Stops and deletes `OmvixBatteryService` from SCM, waiting briefly for SCM purge.
+/// Returns `true` if a service handle was opened and deleted (best-effort).
+pub(crate) fn stop_and_delete_scm_service() -> bool {
+    let mut deleted = false;
     if let Ok(scm_raw) =
         unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
     {
@@ -603,8 +675,9 @@ pub fn uninstall_service_zero_trace() -> Result<String> {
         } {
             let svc = ScHandleGuard(svc_raw);
             let _ = stop_and_wait(svc.0);
-            if let Err(err) = unsafe { DeleteService(svc.0) } {
-                tracing::warn!("DeleteService warning: {err}");
+            match unsafe { DeleteService(svc.0) } {
+                Ok(()) => deleted = true,
+                Err(err) => tracing::warn!("DeleteService warning: {err}"),
             }
             drop(svc);
 
@@ -623,11 +696,68 @@ pub fn uninstall_service_zero_trace() -> Result<String> {
             }
         }
     }
+    deleted
+}
 
-    // Restore factory 0x2B Auto normal charging so battery is never left locked after uninstall
+/// Restores factory `0x2B Auto` charging so the battery is never left locked after service removal.
+pub(crate) fn restore_battery_auto_best_effort() {
     if let Err(err) = WindowsBatteryBackend::new().set_charge_mode(BatteryChargeMode::Auto) {
         tracing::warn!("Could not reset 0x2B to Auto during uninstall: {err}");
     }
+}
+
+/// Stops and deletes `OmvixBatteryService`, restores `0x2B Auto`, and removes the service binary
+/// and `C:\ProgramData\OmvixHub` without deleting the installed Inno Setup GUI application.
+pub fn uninstall_service_only() -> Result<String> {
+    require_admin("uninstall OmvixBatteryService")?;
+
+    let _ = stop_and_delete_scm_service();
+    restore_battery_auto_best_effort();
+
+    let mut deferred_reboot = false;
+    let exe_path = paths::installed_service_exe();
+    if exe_path.exists() {
+        let current = std::env::current_exe().ok();
+        let is_self = current
+            .as_deref()
+            .is_some_and(|cur| same_file(cur, &exe_path));
+        if is_self {
+            if schedule_delete_on_reboot(&exe_path) {
+                deferred_reboot = true;
+            }
+        } else if !crate::security_fs::is_reparse_point(&exe_path)
+            && while_in_use(|| fs::remove_file(&exe_path)).is_err()
+            && schedule_delete_on_reboot(&exe_path)
+        {
+            deferred_reboot = true;
+        }
+    }
+
+    let d_dir = paths::omvix_program_data_dir();
+    if d_dir.exists()
+        && while_in_use(|| crate::security_fs::remove_dir_tree_no_reparse(&d_dir)).is_err()
+        && schedule_delete_on_reboot(&d_dir)
+    {
+        deferred_reboot = true;
+    }
+
+    let msg = if deferred_reboot {
+        "Service removed & 0x2B Auto restored; locked service files scheduled for deletion on reboot"
+            .to_string()
+    } else {
+        "OmvixBatteryService & ProgramData removed (0x2B Auto restored)".to_string()
+    };
+    tracing::info!(%msg);
+    Ok(msg)
+}
+
+/// Stops and deletes `OmvixBatteryService` from SCM, restores `0x2B Auto`, and removes all files & folders
+/// under `C:\Program Files\OmvixHub` and `C:\ProgramData\OmvixHub` with zero leftover traces.
+pub fn uninstall_service_zero_trace() -> Result<String> {
+    require_admin("uninstall OmvixBatteryService")?;
+
+    let _ = stop_and_delete_scm_service();
+    restore_battery_auto_best_effort();
 
     let mut deferred_reboot = false;
     crate::autostart::remove_autostart_and_installed_copy();
@@ -722,22 +852,28 @@ fn daemon_log(line: &str) {
     let Some(parent) = path.parent() else {
         return;
     };
-    if is_reparse_point(parent) {
+    if is_reparse_point(parent) || has_reparse_ancestor(parent) {
         return;
     }
-    if !parent.exists() {
-        let _ = ensure_secure_program_data_dir(parent);
+    if !parent.exists() && ensure_secure_program_data_dir(parent).is_err() {
+        return;
     }
-    if !is_reparse_point(&path) && fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX_BYTES) {
+    let Ok(mut file) = open_log_no_reparse(&path) else {
+        return;
+    };
+    if file.metadata().is_ok_and(|m| m.len() > LOG_MAX_BYTES) {
+        drop(file);
         let backup = path.with_extension("log.old");
         if !is_reparse_point(&backup) {
             let _ = fs::rename(&path, backup);
         }
+        let Ok(reopened) = open_log_no_reparse(&path) else {
+            return;
+        };
+        file = reopened;
     }
-    if let Ok(mut file) = open_log_no_reparse(&path) {
-        let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
-        let _ = writeln!(file, "{ts} | {line}");
-    }
+    let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+    let _ = writeln!(file, "{ts} | {line}");
 }
 
 fn send_daemon_event(ev: DaemonEvent) {
@@ -833,7 +969,10 @@ fn run_daemon_loop(rx: &Receiver<DaemonEvent>) -> u32 {
     let mut engine = BatteryCareEngine::new();
 
     if let Err(err) = ensure_secure_program_data_dir(&paths::omvix_program_data_dir()) {
-        daemon_log(&format!("Warning: ProgramData ACL repair returned: {err}"));
+        daemon_log(&format!(
+            "FATAL: ProgramData ACL hardening failed ({err}); aborting service startup"
+        ));
+        return 1;
     }
     let cfg_path = config_file_path();
     let mut svc_cfg = BatteryServiceConfig::load_from_path(&cfg_path).unwrap_or_default();
@@ -878,14 +1017,20 @@ fn run_daemon_loop(rx: &Receiver<DaemonEvent>) -> u32 {
         let poll_secs = svc_cfg.poll_interval_secs.clamp(2, 60);
         if last_eval.is_none_or(|t| t.elapsed() >= Duration::from_secs(poll_secs)) {
             last_eval = Some(Instant::now());
-            match battery_be.get_battery_status() {
-                Ok(bat) => {
+            let fast_bat = match crate::telemetry::read_fast_battery_ac_and_pct() {
+                (Some(ac), Some(pct)) => Ok((ac, pct)),
+                _ => battery_be
+                    .get_battery_status()
+                    .map(|b| (b.ac_connected, b.charge_percent)),
+            };
+            match fast_bat {
+                Ok((ac_connected, charge_percent)) => {
                     let (target, travel_changed) = evaluate_service_tick(
                         &mut engine,
                         &mut svc_cfg,
                         &mut bat_cfg,
-                        bat.charge_percent,
-                        bat.ac_connected,
+                        charge_percent,
+                        ac_connected,
                         chrono::Utc::now().timestamp(),
                     );
                     if travel_changed {
@@ -904,8 +1049,7 @@ fn run_daemon_loop(rx: &Receiver<DaemonEvent>) -> u32 {
                             Ok(()) => {
                                 last_applied = Some(target);
                                 daemon_log(&format!(
-                                    "Applied {target:?} (bat={}%, ac={})",
-                                    bat.charge_percent, bat.ac_connected
+                                    "Applied {target:?} (bat={charge_percent}%, ac={ac_connected})",
                                 ));
                             }
                             Err(err) => {
@@ -931,9 +1075,9 @@ fn run_daemon_loop(rx: &Receiver<DaemonEvent>) -> u32 {
             }
             Ok(DaemonEvent::Shutdown(ack)) => {
                 let now_utc = chrono::Utc::now().timestamp();
-                let target = match battery_be.get_battery_status() {
-                    Ok(bat) => decide_off_state_mode_at(&svc_cfg, bat.charge_percent, now_utc),
-                    Err(_) => decide_off_state_fallback(&svc_cfg, now_utc),
+                let target = match crate::telemetry::read_fast_battery_pct() {
+                    Some(pct) => decide_off_state_mode_at(&svc_cfg, pct, now_utc),
+                    None => decide_off_state_fallback(&svc_cfg, now_utc),
                 };
                 let _ = battery_be.set_charge_mode(target);
                 daemon_log(&format!(
@@ -944,9 +1088,9 @@ fn run_daemon_loop(rx: &Receiver<DaemonEvent>) -> u32 {
             }
             Ok(DaemonEvent::Suspend(ack)) => {
                 let now_utc = chrono::Utc::now().timestamp();
-                let target = match battery_be.get_battery_status() {
-                    Ok(bat) => decide_off_state_mode_at(&svc_cfg, bat.charge_percent, now_utc),
-                    Err(_) => decide_off_state_fallback(&svc_cfg, now_utc),
+                let target = match crate::telemetry::read_fast_battery_pct() {
+                    Some(pct) => decide_off_state_mode_at(&svc_cfg, pct, now_utc),
+                    None => decide_off_state_fallback(&svc_cfg, now_utc),
                 };
                 last_applied = if battery_be.set_charge_mode(target).is_ok() {
                     Some(target)

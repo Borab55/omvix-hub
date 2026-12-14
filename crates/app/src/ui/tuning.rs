@@ -45,7 +45,7 @@ pub fn render(
                 .unwrap_or_else(|| "—".into());
             status_badge(ui, &format!("Fan: {gpu_rpm}"), accent);
             if st.telemetry.gpu_sleeping {
-                status_badge(ui, &i18n.t("cockpit.gpu_sleep_short"), muted_c);
+                status_badge(ui, i18n.t("cockpit.gpu_sleep_short"), muted_c);
             } else {
                 if let Some(w) = st.telemetry.gpu_power_w {
                     status_badge(ui, &format!("{w:.0} W"), ok_c);
@@ -70,7 +70,7 @@ pub fn render(
 
         if st.telemetry.gpu_sleeping {
             ui.horizontal_wrapped(|ui| {
-                status_badge(ui, &i18n.t("gpu.sleeping_badge"), ok_c);
+                status_badge(ui, i18n.t("gpu.sleeping_badge"), ok_c);
                 ui.label(RichText::new(i18n.t("gpu.sleeping_desc")).size(12.0));
             });
         } else {
@@ -128,9 +128,9 @@ pub fn render(
                 let mut next_link = cfg.thermal_fan.link_cpu_gpu_fans;
                 if feature_toggle_button(
                     ui,
-                    &i18n.t("fan.link_cpu_gpu"),
+                    i18n.t("fan.link_cpu_gpu"),
                     &mut next_link,
-                    &i18n.t("common.enabled"),
+                    i18n.t("common.enabled"),
                     t,
                 )
                 .on_hover_text(i18n.t("fan.link_cpu_gpu_desc"))
@@ -199,7 +199,7 @@ pub fn render(
                     t,
                 ) {
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                 }
             }
         }
@@ -221,7 +221,7 @@ pub fn render(
                 (GpuMode::Optimus, "gpu.mode_optimus"),
             ] {
                 let selected = draft.pending_gpu_mode.unwrap_or(cur) == mode;
-                if pill_button(ui, &i18n.t(key), selected, t).clicked() {
+                if pill_button(ui, i18n.t(key), selected, t).clicked() {
                     if cur == mode {
                         draft.pending_gpu_mode = None;
                     } else {
@@ -237,12 +237,11 @@ pub fn render(
                 GpuMode::Hybrid => i18n.t("gpu.mode_hybrid"),
                 GpuMode::Discrete => i18n.t("gpu.mode_discrete"),
                 GpuMode::Optimus => i18n.t("gpu.mode_optimus"),
-                GpuMode::Unknown => format!("{pending:?}"),
+                GpuMode::Unknown => "Unknown",
             };
             ui.colored_label(
                 warn_c,
-                RichText::new(i18n.t_fmt("gpu.mux_confirm_prompt", &[("mode", &mode_lbl)]))
-                    .strong(),
+                RichText::new(i18n.t_fmt("gpu.mux_confirm_prompt", &[("mode", mode_lbl)])).strong(),
             );
             ui.colored_label(
                 err_c,
@@ -250,7 +249,7 @@ pub fn render(
             );
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                if pill_button(ui, &i18n.t("gpu.confirm_apply"), true, t).clicked() {
+                if pill_button(ui, i18n.t("gpu.confirm_apply"), true, t).clicked() {
                     draft.pending_gpu_mode = None;
                     draft.gpu_reboot_dismissed = false;
                     on_cmd(WorkerCommand::SetGpuMode(pending));
@@ -268,7 +267,7 @@ pub fn render(
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(accent, RichText::new(i18n.t("gpu.reboot_prompt")).strong());
-                if pill_button(ui, &i18n.t("gpu.reboot_now"), true, t).clicked() {
+                if pill_button(ui, i18n.t("gpu.reboot_now"), true, t).clicked() {
                     on_cmd(WorkerCommand::RebootSystem);
                 }
                 if ui.button(i18n.t("gpu.reboot_later")).clicked() {

@@ -199,8 +199,15 @@ impl FanCurve {
             return floor_if_hot(FAN_CURVE_SAFETY_FLOOR_SPEED_PCT);
         }
 
-        let mut sorted = self.points.clone();
-        sorted.sort_by_key(|p| p.temp_c);
+        let mut owned_sorted;
+        let sorted: &[FanCurvePoint] = if self.points.windows(2).all(|w| w[0].temp_c <= w[1].temp_c)
+        {
+            &self.points
+        } else {
+            owned_sorted = self.points.clone();
+            owned_sorted.sort_by_key(|p| p.temp_c);
+            &owned_sorted
+        };
 
         let first = sorted[0];
         let last = sorted[sorted.len() - 1];
@@ -395,8 +402,15 @@ impl FanCurve {
 
     /// Encodes the fan curve as a compact shareable code (`OMVIXCURVE1|<hyst>|<t:s,...>`).
     pub fn encode_share_code(&self) -> String {
-        let mut sorted = self.points.clone();
-        sorted.sort_by_key(|p| p.temp_c);
+        let mut owned_sorted;
+        let sorted: &[FanCurvePoint] = if self.points.windows(2).all(|w| w[0].temp_c <= w[1].temp_c)
+        {
+            &self.points
+        } else {
+            owned_sorted = self.points.clone();
+            owned_sorted.sort_by_key(|p| p.temp_c);
+            &owned_sorted
+        };
         let pairs: Vec<String> = sorted
             .iter()
             .map(|p| format!("{}:{}", p.temp_c, p.speed_pct))
@@ -410,10 +424,18 @@ impl FanCurve {
 
     /// Imports a fan curve from either an `OMVIXCURVE1|...` code or JSON, enforcing safety normalization.
     pub fn decode_share_code(raw: &str) -> crate::Result<Self> {
+        const MAX_CURVE_SHARE_CODE_BYTES: usize = 4096;
+        const MAX_CURVE_IMPORT_POINTS: usize = 64;
+
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(crate::OmvixError::Config(
                 "Fan curve input is empty".to_string(),
+            ));
+        }
+        if trimmed.len() > MAX_CURVE_SHARE_CODE_BYTES {
+            return Err(crate::OmvixError::Config(
+                "Fan curve input exceeds maximum allowed length".to_string(),
             ));
         }
 
@@ -421,18 +443,30 @@ impl FanCurve {
             serde_json::from_str::<Self>(trimmed)
                 .map_err(|e| crate::OmvixError::Config(format!("Invalid curve JSON: {e}")))?
         } else {
-            let parts: Vec<&str> = trimmed.split('|').collect();
-            if parts.len() != 3 || parts[0] != "OMVIXCURVE1" {
+            let mut split = trimmed.split('|');
+            let header = split.next().unwrap_or("");
+            let hyst_str = split.next().unwrap_or("");
+            let points_str = split.next().unwrap_or("");
+            if header != "OMVIXCURVE1"
+                || hyst_str.is_empty()
+                || points_str.is_empty()
+                || split.next().is_some()
+            {
                 return Err(crate::OmvixError::Config(
                     "Invalid curve format (expected OMVIXCURVE1|<hyst>|<t:s,...> or JSON)"
                         .to_string(),
                 ));
             }
-            let hysteresis_c: u8 = parts[1].trim().parse().map_err(|_| {
+            let hysteresis_c: u8 = hyst_str.trim().parse().map_err(|_| {
                 crate::OmvixError::Config("Invalid curve hysteresis value".to_string())
             })?;
             let mut points = Vec::new();
-            for pair in parts[2].split(',') {
+            for pair in points_str.split(',') {
+                if points.len() >= MAX_CURVE_IMPORT_POINTS {
+                    return Err(crate::OmvixError::Config(
+                        "Imported fan curve contains too many points".to_string(),
+                    ));
+                }
                 let Some((t_str, s_str)) = pair.trim().split_once(':') else {
                     return Err(crate::OmvixError::Config(format!(
                         "Invalid curve point `{pair}` (expected temp:speed)"
@@ -684,6 +718,29 @@ pub struct DiagnosticReport {
     pub probes: Vec<WmiProbeEntry>,
 }
 
+/// Runtime location/deployment classification of the active Omvix Hub binary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppRuntimeMode {
+    Installed,
+    Portable,
+    #[default]
+    CustomLocation,
+}
+
+/// Classifies the active runtime mode from installation and `portable.flag` indicators.
+pub fn classify_runtime_mode(
+    running_from_installed: bool,
+    portable_flag_present: bool,
+) -> AppRuntimeMode {
+    if portable_flag_present {
+        AppRuntimeMode::Portable
+    } else if running_from_installed {
+        AppRuntimeMode::Installed
+    } else {
+        AppRuntimeMode::CustomLocation
+    }
+}
+
 /// Installation & autostart integrity status for the protected `Program Files` GUI copy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstalledCopyStatus {
@@ -692,6 +749,8 @@ pub struct InstalledCopyStatus {
     pub running_from_installed: bool,
     pub installed_is_outdated: bool,
     pub task_exists: bool,
+    pub current_exe_path: String,
+    pub runtime_mode: AppRuntimeMode,
 }
 
 #[cfg(test)]
@@ -863,6 +922,20 @@ mod tests {
         assert_eq!(
             WindowsPowerOverlay::BestPerformance.guid_u128(),
             0xded574b5_45a0_4f42_8737_46345c09c238
+        );
+    }
+
+    #[test]
+    fn classify_runtime_mode_covers_all_combinations() {
+        assert_eq!(classify_runtime_mode(false, true), AppRuntimeMode::Portable);
+        assert_eq!(classify_runtime_mode(true, true), AppRuntimeMode::Portable);
+        assert_eq!(
+            classify_runtime_mode(true, false),
+            AppRuntimeMode::Installed
+        );
+        assert_eq!(
+            classify_runtime_mode(false, false),
+            AppRuntimeMode::CustomLocation
         );
     }
 }

@@ -49,7 +49,7 @@ pub fn render(
             ] {
                 let selected = cfg.general.custom_theme.card_radius == card_r
                     && cfg.general.custom_theme.control_radius == ctrl_r;
-                if pill_button(ui, &i18n.t(key), selected, &theme_snapshot).clicked() {
+                if pill_button(ui, i18n.t(key), selected, &theme_snapshot).clicked() {
                     cfg.general.custom_theme.card_radius = card_r;
                     cfg.general.custom_theme.control_radius = ctrl_r;
                     if !cfg.general.custom_theme.is_high_contrast() {
@@ -157,9 +157,9 @@ pub fn render(
         let mut high_contrast = cfg.general.custom_theme.is_high_contrast();
         if feature_toggle_button(
             ui,
-            &i18n.t("settings.high_contrast_mode"),
+            i18n.t("settings.high_contrast_mode"),
             &mut high_contrast,
-            &i18n.t("common.enabled"),
+            i18n.t("common.enabled"),
             &theme_snapshot,
         )
         .changed()
@@ -214,7 +214,7 @@ pub fn render(
                         &saved.name,
                         rgb(saved.accent),
                         active,
-                        &del_tip,
+                        del_tip,
                         &theme_snapshot,
                     );
                     match chip_action {
@@ -255,7 +255,7 @@ pub fn render(
             }
             if pill_button(
                 ui,
-                &i18n.t("settings.save_theme_btn"),
+                i18n.t("settings.save_theme_btn"),
                 false,
                 &theme_snapshot,
             )
@@ -280,16 +280,16 @@ pub fn render(
                     cfg.general.custom_themes.push(to_save);
                 }
                 on_save();
-                draft.status_msg = Some((i18n.t("settings.theme_saved"), false));
+                draft.status_msg = Some((i18n.t("settings.theme_saved").to_string(), false));
             }
         });
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if feature_toggle_button(
                 ui,
-                &i18n.t("settings.theme_dark_base"),
+                i18n.t("settings.theme_dark_base"),
                 &mut cfg.general.custom_theme.dark_base,
-                &i18n.t("common.enabled"),
+                i18n.t("common.enabled"),
                 &theme_snapshot,
             )
             .changed()
@@ -391,12 +391,12 @@ pub fn render(
             ui.label(i18n.t("settings.share_code"));
             if ui.button(i18n.t("settings.copy_theme")).clicked() {
                 ui.ctx().copy_text(share_code.clone());
-                draft.status_msg = Some((i18n.t("settings.theme_copied"), false));
+                draft.status_msg = Some((i18n.t("settings.theme_copied").to_string(), false));
             }
             if ui.button(i18n.t("settings.copy_theme_json")).clicked() {
                 if let Ok(json) = serde_json::to_string_pretty(&cfg.general.custom_theme) {
                     ui.ctx().copy_text(json);
-                    draft.status_msg = Some((i18n.t("settings.theme_copied"), false));
+                    draft.status_msg = Some((i18n.t("settings.theme_copied").to_string(), false));
                 }
             }
         });
@@ -431,7 +431,8 @@ pub fn render(
                         on_save();
                         actions.theme_changed = true;
                         draft.import_input.clear();
-                        draft.status_msg = Some((i18n.t("settings.theme_imported"), false));
+                        draft.status_msg =
+                            Some((i18n.t("settings.theme_imported").to_string(), false));
                     }
                     Err(err) => {
                         draft.status_msg = Some((err.to_string(), true));

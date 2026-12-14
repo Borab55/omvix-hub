@@ -17,7 +17,7 @@ pub struct OverlayDraftState {
     pub capture_error: Option<String>,
 }
 
-fn position_label(i18n: &I18n, pos: OverlayPosition) -> String {
+fn position_label(i18n: &I18n, pos: OverlayPosition) -> &str {
     match pos {
         OverlayPosition::TopLeft => i18n.t("overlay.pos_top_left"),
         OverlayPosition::TopCenter => i18n.t("overlay.pos_top_center"),
@@ -25,6 +25,36 @@ fn position_label(i18n: &I18n, pos: OverlayPosition) -> String {
         OverlayPosition::BottomLeft => i18n.t("overlay.pos_bottom_left"),
         OverlayPosition::BottomCenter => i18n.t("overlay.pos_bottom_center"),
         OverlayPosition::BottomRight => i18n.t("overlay.pos_bottom_right"),
+    }
+}
+
+fn handle_overlay_slider_commit(
+    ui: &egui::Ui,
+    id_salt: &str,
+    resp: &egui::Response,
+    cfg: &AppConfig,
+    on_save: &mut dyn FnMut(),
+    on_cmd: &mut dyn FnMut(WorkerCommand),
+) {
+    if resp.changed() {
+        let ts_id = ui.make_persistent_id(id_salt).with("ov_slider_ts");
+        let now = std::time::Instant::now();
+        let due = ui.ctx().data_mut(|d| {
+            let allow = d.get_temp::<std::time::Instant>(ts_id).is_none_or(|prev| {
+                now.duration_since(prev) >= std::time::Duration::from_millis(60)
+            });
+            if allow {
+                d.insert_temp(ts_id, now);
+            }
+            allow
+        });
+        if due {
+            on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
+        }
+    }
+    if control_committed(ui, id_salt, resp) {
+        on_save();
+        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
     }
 }
 
@@ -55,20 +85,20 @@ pub fn render(
         ui.horizontal_wrapped(|ui| {
             if section_toggle_button(
                 ui,
-                &i18n.t("overlay.enable"),
+                i18n.t("overlay.enable"),
                 &mut cfg.overlay.enabled,
-                &i18n.t("common.enabled"),
+                i18n.t("common.enabled"),
                 t,
             )
             .changed()
             {
                 on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
             }
 
             let (badge_text, badge_color) = if !cfg.overlay.enabled {
                 (
-                    i18n.t("overlay.status_inactive"),
+                    i18n.t("overlay.status_inactive").to_string(),
                     ui.visuals().weak_text_color(),
                 )
             } else {
@@ -78,12 +108,21 @@ pub fn render(
                             .replace("{fps}", &format!("{:.0}", state.fps.fps.unwrap_or(0.0))),
                         ok_c,
                     ),
-                    FpsSource::RequiresAdmin => (i18n.t("overlay.status_admin"), warn_c),
-                    FpsSource::Unavailable => (i18n.t("overlay.status_unavailable"), err_c),
+                    FpsSource::RequiresAdmin => {
+                        (i18n.t("overlay.status_admin").to_string(), warn_c)
+                    }
+                    FpsSource::Unavailable => {
+                        (i18n.t("overlay.status_unavailable").to_string(), err_c)
+                    }
                     FpsSource::EtwWaiting | FpsSource::Inactive => {
-                        (i18n.t("overlay.status_waiting"), accent)
+                        (i18n.t("overlay.status_waiting").to_string(), accent)
                     }
                 }
+            };
+            let badge_text = if !cfg.overlay.enabled {
+                std::borrow::Cow::Borrowed(i18n.t("overlay.status_inactive"))
+            } else {
+                std::borrow::Cow::Owned(badge_text)
             };
             status_badge(ui, &badge_text, badge_color);
         });
@@ -107,7 +146,7 @@ pub fn render(
                     (i18n.t("common.status_error"), err_c)
                 }
             };
-            status_badge(ui, &badge_text, badge_color);
+            status_badge(ui, badge_text, badge_color);
             if let HotkeyBindStatus::Bound(combo) = bind_status {
                 ui.weak(combo);
             }
@@ -126,7 +165,8 @@ pub fn render(
                     on_rebind_hotkeys();
                 }
                 ShortcutCaptureResult::RejectedNeedsModifier(_) => {
-                    draft.capture_error = Some(i18n.t("hotkeys.modifier_required_hint"));
+                    draft.capture_error =
+                        Some(i18n.t("hotkeys.modifier_required_hint").to_string());
                 }
                 ShortcutCaptureResult::Cancelled => {
                     draft.capturing_shortcut = false;
@@ -141,9 +181,12 @@ pub fn render(
 
         ui.horizontal_wrapped(|ui| {
             let display_text = if draft.capturing_shortcut {
-                live_preview.unwrap_or_else(|| i18n.t("hotkeys.recording_prompt"))
+                live_preview
+                    .as_deref()
+                    .unwrap_or_else(|| i18n.t("hotkeys.recording_prompt"))
+                    .to_string()
             } else if cfg.overlay.toggle_shortcut.trim().is_empty() {
-                i18n.t("hotkeys.not_set")
+                i18n.t("hotkeys.not_set").to_string()
             } else {
                 cfg.overlay.toggle_shortcut.trim().to_string()
             };
@@ -190,7 +233,7 @@ pub fn render(
             } else {
                 i18n.t("hotkeys.record_btn")
             };
-            if pill_button(ui, &record_label, draft.capturing_shortcut, t).clicked() {
+            if pill_button(ui, record_label, draft.capturing_shortcut, t).clicked() {
                 draft.capturing_shortcut = !draft.capturing_shortcut;
                 draft.capture_error = None;
             }
@@ -208,9 +251,9 @@ pub fn render(
             #[cfg(windows)]
             if !cfg.overlay.toggle_shortcut.trim().is_empty() {
                 if parse_shortcut(&cfg.overlay.toggle_shortcut).is_ok() {
-                    status_badge(ui, &i18n.t("common.status_ok"), ok_c);
+                    status_badge(ui, i18n.t("common.status_ok"), ok_c);
                 } else {
-                    status_badge(ui, &i18n.t("common.status_error"), err_c);
+                    status_badge(ui, i18n.t("common.status_error"), err_c);
                 }
             }
         });
@@ -273,7 +316,7 @@ pub fn render(
                 for pos in row {
                     if pill_button(
                         ui,
-                        &position_label(i18n, pos),
+                        position_label(i18n, pos),
                         cfg.overlay.position == pos,
                         t,
                     )
@@ -282,7 +325,7 @@ pub fn render(
                     {
                         cfg.overlay.position = pos;
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     }
                 }
             });
@@ -294,11 +337,8 @@ pub fn render(
             let resp_x = ui.add(egui::Slider::new(&mut mx, 0..=400).suffix(" px"));
             if resp_x.changed() {
                 cfg.overlay.margin_x = mx;
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
             }
-            if control_committed(ui, "ov_margin_x", &resp_x) {
-                on_save();
-            }
+            handle_overlay_slider_commit(ui, "ov_margin_x", &resp_x, cfg, on_save, on_cmd);
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(i18n.t("overlay.margin_y"));
@@ -306,11 +346,8 @@ pub fn render(
             let resp_y = ui.add(egui::Slider::new(&mut my, 0..=400).suffix(" px"));
             if resp_y.changed() {
                 cfg.overlay.margin_y = my;
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
             }
-            if control_committed(ui, "ov_margin_y", &resp_y) {
-                on_save();
-            }
+            handle_overlay_slider_commit(ui, "ov_margin_y", &resp_y, cfg, on_save, on_cmd);
         });
     });
 
@@ -324,12 +361,12 @@ pub fn render(
                 (OverlayLayout::CompactVertical, "overlay.layout_vertical"),
                 (OverlayLayout::HorizontalBar, "overlay.layout_horizontal"),
             ] {
-                if pill_button(ui, &i18n.t(key), cfg.overlay.layout == layout, t).clicked()
+                if pill_button(ui, i18n.t(key), cfg.overlay.layout == layout, t).clicked()
                     && cfg.overlay.layout != layout
                 {
                     cfg.overlay.layout = layout;
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                 }
             }
         });
@@ -341,11 +378,8 @@ pub fn render(
             let resp_op = ui.add(egui::Slider::new(&mut op, 25..=100).suffix("%"));
             if resp_op.changed() {
                 cfg.overlay.opacity_pct = op;
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
             }
-            if control_committed(ui, "ov_opacity", &resp_op) {
-                on_save();
-            }
+            handle_overlay_slider_commit(ui, "ov_opacity", &resp_op, cfg, on_save, on_cmd);
         });
 
         ui.horizontal_wrapped(|ui| {
@@ -354,11 +388,8 @@ pub fn render(
             let resp_sc = ui.add(egui::Slider::new(&mut sc, 80..=150).suffix("%"));
             if resp_sc.changed() {
                 cfg.overlay.scale_pct = sc;
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
             }
-            if control_committed(ui, "ov_scale", &resp_sc) {
-                on_save();
-            }
+            handle_overlay_slider_commit(ui, "ov_scale", &resp_sc, cfg, on_save, on_cmd);
         });
 
         ui.add_space(4.0);
@@ -376,7 +407,7 @@ pub fn render(
                 {
                     cfg.overlay.graph_window_secs = secs;
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                 }
             }
         });
@@ -459,7 +490,7 @@ pub fn render(
 
         if metrics_changed {
             on_save();
-            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+            on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
         }
     });
 }

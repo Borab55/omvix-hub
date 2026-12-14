@@ -3,9 +3,10 @@ use chrono::Local;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::fmt::format::Writer as FmtWriter;
@@ -79,102 +80,199 @@ impl LogConfig {
     }
 
     pub fn max_total_bytes(&self) -> u64 {
-        self.max_total_mb.max(1) * 1024 * 1024
+        self.max_total_mb.clamp(1, 1024).saturating_mul(1024 * 1024)
     }
 }
 
 /// Returns the platform-appropriate log directory:
+/// - Portable Mode (`portable.flag` beside exe): `<exe_dir>\data\logs`
 /// - Windows: `%LOCALAPPDATA%\OmvixHub\logs`
 /// - Linux: `~/.local/state/omvix-hub/logs` (or XDG data/cache fallback)
 pub fn default_log_dir() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local_app_data).join("OmvixHub").join("logs");
-    }
-
-    if let Some(dirs) = ProjectDirs::from("io", "omvix", "OmvixHub") {
-        if let Some(state_dir) = dirs.state_dir() {
-            return state_dir.join("logs");
+    let fallback = {
+        #[cfg(target_os = "windows")]
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            PathBuf::from(local_app_data).join("OmvixHub").join("logs")
+        } else if let Some(dirs) = ProjectDirs::from("io", "omvix", "OmvixHub") {
+            if let Some(state_dir) = dirs.state_dir() {
+                state_dir.join("logs")
+            } else {
+                dirs.data_local_dir().join("logs")
+            }
+        } else {
+            std::env::temp_dir().join("omvix-hub").join("logs")
         }
-        return dirs.data_local_dir().join("logs");
-    }
+        #[cfg(not(target_os = "windows"))]
+        if let Some(dirs) = ProjectDirs::from("io", "omvix", "OmvixHub") {
+            if let Some(state_dir) = dirs.state_dir() {
+                state_dir.join("logs")
+            } else {
+                dirs.data_local_dir().join("logs")
+            }
+        } else {
+            std::env::temp_dir().join("omvix-hub").join("logs")
+        }
+    };
 
-    std::env::temp_dir().join("omvix-hub").join("logs")
+    crate::portable::resolve_log_dir_for_exe(std::env::current_exe().ok().as_deref(), fallback)
 }
+
+const LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+const LOG_FLUSH_BYTES: usize = 4096;
+const LOG_ROTATE_BACKOFF: Duration = Duration::from_secs(5);
+const MAX_ROTATE_FILES_CAP: usize = 32;
 
 struct InnerWriter {
     dir: PathBuf,
-    file: BufWriter<File>,
+    file: Option<BufWriter<File>>,
     current_bytes: u64,
+    buffered_since_flush: usize,
+    last_flush: Instant,
+    last_rotate_failure: Option<Instant>,
     max_bytes_per_file: u64,
     max_files: usize,
 }
 
 impl InnerWriter {
+    fn reject_if_reparse(path: &Path) -> io::Result<()> {
+        if crate::is_path_reparse_or_symlink(path) || crate::has_reparse_or_symlink_ancestor(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing to access symlink or reparse log path {}",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn open_active(dir: &Path) -> io::Result<(BufWriter<File>, u64)> {
+        if crate::is_path_reparse_or_symlink(dir) || crate::has_reparse_or_symlink_ancestor(dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing to initialize logging in symlink or reparse directory {}",
+                    dir.display()
+                ),
+            ));
+        }
         fs::create_dir_all(dir)?;
         let active_path = dir.join("omvix.log");
-        let existing_len = fs::metadata(&active_path).map(|m| m.len()).unwrap_or(0);
+        if crate::is_path_reparse_or_symlink(&active_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing to append to symlink or reparse log file {}",
+                    active_path.display()
+                ),
+            ));
+        }
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&active_path)?;
+        let existing_len = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok((BufWriter::new(file), existing_len))
     }
 
+    fn ensure_open(&mut self) -> io::Result<&mut BufWriter<File>> {
+        if self.file.is_none() {
+            let (writer, len) = Self::open_active(&self.dir)?;
+            self.file = Some(writer);
+            self.current_bytes = len;
+            self.buffered_since_flush = 0;
+        }
+        Ok(self.file.as_mut().expect("log file opened"))
+    }
+
+    fn flush_inner(&mut self) -> io::Result<()> {
+        if let Some(ref mut writer) = self.file {
+            writer.flush()?;
+        }
+        self.buffered_since_flush = 0;
+        self.last_flush = Instant::now();
+        Ok(())
+    }
+
     fn rotate(&mut self) -> io::Result<()> {
-        let _ = self.file.flush();
+        if self
+            .last_rotate_failure
+            .is_some_and(|at| at.elapsed() < LOG_ROTATE_BACKOFF)
+        {
+            return Ok(());
+        }
+
+        let _ = self.flush_inner();
 
         if self.max_files <= 1 {
-            // Single-file reset mode: truncate omvix.log and start fresh.
             let active_path = self.dir.join("omvix.log");
+            Self::reject_if_reparse(&active_path)?;
+            self.file = None;
             let file = OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
                 .open(&active_path)?;
-            self.file = BufWriter::new(file);
+            self.file = Some(BufWriter::new(file));
             self.current_bytes = 0;
+            self.buffered_since_flush = 0;
+            self.last_rotate_failure = None;
             return Ok(());
         }
 
-        // Remove the oldest rotated file if it exists.
+        let active = self.dir.join("omvix.log");
+        let stage = self.dir.join("omvix.stage.log");
+        Self::reject_if_reparse(&active)?;
+        Self::reject_if_reparse(&stage)?;
+
+        // Drop active file handle cleanly so Windows allows renaming without dummy files.
+        self.file = None;
+
+        if active.exists() {
+            if stage.exists() {
+                let _ = fs::remove_file(&stage);
+            }
+            if let Err(err) = fs::rename(&active, &stage) {
+                self.last_rotate_failure = Some(Instant::now());
+                let (writer, len) = Self::open_active(&self.dir)?;
+                self.file = Some(writer);
+                self.current_bytes = len;
+                let _ = err;
+                return Ok(());
+            }
+        }
+
         let oldest = self.dir.join(format!("omvix.{}.log", self.max_files - 1));
-        if oldest.exists() {
+        if oldest.exists() && !crate::is_path_reparse_or_symlink(&oldest) {
             let _ = fs::remove_file(&oldest);
         }
 
-        // Shift omvix.{i}.log -> omvix.{i+1}.log
         for i in (1..=(self.max_files - 2)).rev() {
             let src = self.dir.join(format!("omvix.{i}.log"));
             let dst = self.dir.join(format!("omvix.{}.log", i + 1));
-            if src.exists() {
+            if src.exists()
+                && !crate::is_path_reparse_or_symlink(&src)
+                && !crate::is_path_reparse_or_symlink(&dst)
+            {
                 let _ = fs::rename(&src, &dst);
             }
         }
 
-        // Move active omvix.log -> omvix.1.log
-        let active = self.dir.join("omvix.log");
-        let first_backup = self.dir.join("omvix.1.log");
-        // Drop handle before renaming on Windows by replacing with a temp open or reopening after rename.
-        let mut rotated_tmp = false;
-        if active.exists() {
-            let dummy = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(self.dir.join("omvix.tmp.log"))?;
-            self.file = BufWriter::new(dummy);
-            rotated_tmp = true;
-            let _ = fs::rename(&active, &first_backup);
+        if stage.exists() {
+            let first_backup = self.dir.join("omvix.1.log");
+            if !crate::is_path_reparse_or_symlink(&first_backup)
+                && fs::rename(&stage, &first_backup).is_err()
+            {
+                let _ = fs::remove_file(&stage);
+            }
         }
 
         let (writer, len) = Self::open_active(&self.dir)?;
-        self.file = writer;
-        if rotated_tmp {
-            let _ = fs::remove_file(self.dir.join("omvix.tmp.log"));
-        }
+        self.file = Some(writer);
         self.current_bytes = len;
+        self.buffered_since_flush = 0;
+        self.last_rotate_failure = None;
         Ok(())
     }
 }
@@ -197,14 +295,17 @@ impl SizeRotatingWriter {
         max_files: usize,
     ) -> Result<Self> {
         let dir = dir.into();
-        let max_files = max_files.max(1);
+        let max_files = max_files.clamp(1, MAX_ROTATE_FILES_CAP);
         let max_bytes_per_file = (max_total_bytes / max_files as u64).max(1024);
         let (file, current_bytes) = InnerWriter::open_active(&dir)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(InnerWriter {
                 dir,
-                file,
+                file: Some(file),
                 current_bytes,
+                buffered_since_flush: 0,
+                last_flush: Instant::now(),
+                last_rotate_failure: None,
                 max_bytes_per_file,
                 max_files,
             })),
@@ -213,7 +314,7 @@ impl SizeRotatingWriter {
 
     pub fn flush_all(&self) {
         if let Ok(mut guard) = self.inner.lock() {
-            let _ = guard.file.flush();
+            let _ = guard.flush_inner();
         }
     }
 }
@@ -229,9 +330,17 @@ impl Write for SizeRotatingWriter {
         {
             guard.rotate()?;
         }
-        let written = guard.file.write(buf)?;
+        let written = {
+            let writer = guard.ensure_open()?;
+            writer.write(buf)?
+        };
         guard.current_bytes = guard.current_bytes.saturating_add(written as u64);
-        let _ = guard.file.flush();
+        guard.buffered_since_flush = guard.buffered_since_flush.saturating_add(written);
+        if guard.buffered_since_flush >= LOG_FLUSH_BYTES
+            || guard.last_flush.elapsed() >= LOG_FLUSH_INTERVAL
+        {
+            let _ = guard.flush_inner();
+        }
         Ok(written)
     }
 
@@ -240,7 +349,7 @@ impl Write for SizeRotatingWriter {
             .inner
             .lock()
             .map_err(|_| io::Error::other("log mutex poisoned"))?;
-        guard.file.flush()
+        guard.flush_inner()
     }
 }
 
@@ -254,34 +363,54 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SizeRotatingWriter {
 
 struct OmvixLogFormatter;
 
-struct MessageVisitor {
-    message: Option<String>,
-    fields: Vec<String>,
+struct StreamingVisitor<'a, 'b> {
+    writer: &'a mut FmtWriter<'b>,
+    has_written_field: bool,
+    fmt_err: Option<std::fmt::Error>,
 }
 
-impl MessageVisitor {
-    fn new() -> Self {
-        Self {
-            message: None,
-            fields: Vec::new(),
-        }
-    }
-}
-
-impl Visit for MessageVisitor {
+impl Visit for StreamingVisitor<'_, '_> {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.message = Some(format!("{value:?}"));
+        if self.fmt_err.is_some() {
+            return;
+        }
+        let res = if field.name() == "message" {
+            if self.has_written_field {
+                write!(self.writer, " {value:?}")
+            } else {
+                write!(self.writer, "{value:?}")
+            }
+        } else if self.has_written_field {
+            write!(self.writer, " {}={value:?}", field.name())
         } else {
-            self.fields.push(format!("{}={value:?}", field.name()));
+            write!(self.writer, "{}={value:?}", field.name())
+        };
+        if let Err(e) = res {
+            self.fmt_err = Some(e);
+        } else {
+            self.has_written_field = true;
         }
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.message = Some(value.to_string());
+        if self.fmt_err.is_some() {
+            return;
+        }
+        let res = if field.name() == "message" {
+            if self.has_written_field {
+                write!(self.writer, " {value}")
+            } else {
+                write!(self.writer, "{value}")
+            }
+        } else if self.has_written_field {
+            write!(self.writer, " {}={value}", field.name())
         } else {
-            self.fields.push(format!("{}={value}", field.name()));
+            write!(self.writer, "{}={value}", field.name())
+        };
+        if let Err(e) = res {
+            self.fmt_err = Some(e);
+        } else {
+            self.has_written_field = true;
         }
     }
 }
@@ -307,18 +436,15 @@ where
         };
         let target = event.metadata().target();
 
-        let mut visitor = MessageVisitor::new();
-        event.record(&mut visitor);
-
         write!(writer, "{now} | {level} | {target} | ")?;
-        if let Some(msg) = &visitor.message {
-            write!(writer, "{msg}")?;
-        }
-        for (i, field) in visitor.fields.iter().enumerate() {
-            if i > 0 || visitor.message.is_some() {
-                write!(writer, " ")?;
-            }
-            write!(writer, "{field}")?;
+        let mut visitor = StreamingVisitor {
+            writer: &mut writer,
+            has_written_field: false,
+            fmt_err: None,
+        };
+        event.record(&mut visitor);
+        if let Some(err) = visitor.fmt_err {
+            return Err(err);
         }
         writeln!(writer)
     }
@@ -398,17 +524,41 @@ pub fn init_logging(config: &LogConfig, log_to_stderr: bool) -> Result<LogHandle
 
 /// Lists Omvix log files in `dir` ordered from active (`omvix.log`) to oldest (`omvix.N.log`).
 pub fn list_log_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let active = dir.join("omvix.log");
-    if active.exists() {
-        files.push(active);
+    if crate::is_path_reparse_or_symlink(dir) || crate::has_reparse_or_symlink_ancestor(dir) {
+        return Vec::new();
     }
-    for idx in 1..=32 {
-        let p = dir.join(format!("omvix.{idx}.log"));
-        if p.exists() {
-            files.push(p);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut active = None;
+    let mut rotated: Vec<(usize, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if crate::is_path_reparse_or_symlink(&path) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name == "omvix.log" {
+            active = Some(path);
+        } else if let Some(mid) = name
+            .strip_prefix("omvix.")
+            .and_then(|s| s.strip_suffix(".log"))
+        {
+            if let Ok(idx) = mid.parse::<usize>() {
+                if (1..=MAX_ROTATE_FILES_CAP).contains(&idx) {
+                    rotated.push((idx, path));
+                }
+            }
         }
     }
+    rotated.sort_by_key(|(idx, _)| *idx);
+    let mut files = Vec::with_capacity(rotated.len() + usize::from(active.is_some()));
+    if let Some(p) = active {
+        files.push(p);
+    }
+    files.extend(rotated.into_iter().map(|(_, p)| p));
     files
 }
 
@@ -416,14 +566,24 @@ pub fn list_log_files(dir: &Path) -> Vec<PathBuf> {
 pub fn total_log_bytes(dir: &Path) -> u64 {
     list_log_files(dir)
         .into_iter()
-        .filter_map(|p| fs::metadata(p).ok())
+        .filter_map(|p| fs::symlink_metadata(p).ok())
+        .filter(|m| m.is_file())
         .map(|m| m.len())
         .sum()
 }
 
 /// Removes all Omvix log files in `dir` and recreates an empty `omvix.log`.
 pub fn clear_logs(dir: &Path) -> Result<()> {
+    if crate::is_path_reparse_or_symlink(dir) || crate::has_reparse_or_symlink_ancestor(dir) {
+        return Err(crate::OmvixError::PermissionDenied(format!(
+            "Refusing to clear logs in symlink or reparse directory {}",
+            dir.display()
+        )));
+    }
     for path in list_log_files(dir) {
+        if crate::is_path_reparse_or_symlink(&path) {
+            continue;
+        }
         if path.file_name().and_then(|n| n.to_str()) == Some("omvix.log") {
             let _ = OpenOptions::new().write(true).truncate(true).open(&path);
         } else {
@@ -433,18 +593,61 @@ pub fn clear_logs(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Reads the last `max_lines` lines from `omvix.log` (newest file).
+/// Reads the last `max_lines` lines from `omvix.log` using bounded tail-seeking.
 pub fn tail_logs(dir: &Path, max_lines: usize) -> Vec<String> {
+    if max_lines == 0
+        || crate::is_path_reparse_or_symlink(dir)
+        || crate::has_reparse_or_symlink_ancestor(dir)
+    {
+        return Vec::new();
+    }
     let active = dir.join("omvix.log");
-    let Ok(content) = fs::read_to_string(active) else {
+    if crate::is_path_reparse_or_symlink(&active) {
+        return Vec::new();
+    }
+    let Ok(mut file) = File::open(&active) else {
         return Vec::new();
     };
-    let lines: Vec<String> = content.lines().map(str::to_string).collect();
-    if lines.len() <= max_lines {
-        lines
-    } else {
-        lines[lines.len() - max_lines..].to_vec()
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !meta.is_file() {
+        return Vec::new();
     }
+    const TAIL_WINDOW_BYTES: u64 = 256 * 1024;
+    let len = meta.len();
+    let offset = len.saturating_sub(TAIL_WINDOW_BYTES);
+    if offset > 0 && file.seek(SeekFrom::Start(offset)).is_err() {
+        return Vec::new();
+    }
+    let cap = usize::try_from(len.saturating_sub(offset).min(TAIL_WINDOW_BYTES)).unwrap_or(0);
+    let mut raw = Vec::with_capacity(cap);
+    if Read::take(&mut file, TAIL_WINDOW_BYTES)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let mut start = 0usize;
+    if offset > 0 {
+        while start < raw.len() && (raw[start] & 0b1100_0000) == 0b1000_0000 {
+            start += 1;
+        }
+    }
+    let text = String::from_utf8_lossy(&raw[start..]);
+    let mut ring = std::collections::VecDeque::with_capacity(max_lines.min(1024));
+    let mut lines_iter = text.lines();
+    if offset > 0 {
+        // Discard partial first line after mid-file seek
+        let _ = lines_iter.next();
+    }
+    for line in lines_iter {
+        if ring.len() == max_lines {
+            ring.pop_front();
+        }
+        ring.push_back(line);
+    }
+    ring.into_iter().map(str::to_string).collect()
 }
 
 #[cfg(test)]

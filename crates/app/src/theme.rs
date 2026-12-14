@@ -1631,14 +1631,12 @@ pub fn footer_text_button(
     base_color: Color32,
     hover_color: Color32,
 ) -> Response {
-    let galley =
-        egui::WidgetText::from(egui::RichText::new(label).size(font_size).color(base_color))
-            .into_galley(
-                ui,
-                Some(TextWrapMode::Extend),
-                f32::INFINITY,
-                egui::TextStyle::Button,
-            );
+    let galley = egui::WidgetText::from(egui::RichText::new(label).size(font_size)).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
 
     let pad = vec2(4.0, 2.0);
     let size = vec2(
@@ -1657,22 +1655,8 @@ pub fn footer_text_button(
         } else {
             base_color
         };
-        let paint_galley = if resp.hovered() {
-            egui::WidgetText::from(egui::RichText::new(label).size(font_size).color(fg))
-                .into_galley(
-                    ui,
-                    Some(TextWrapMode::Extend),
-                    f32::INFINITY,
-                    egui::TextStyle::Button,
-                )
-        } else {
-            galley
-        };
-        let text_pos = pos2(
-            rect.left() + pad.x,
-            rect.center().y - paint_galley.size().y * 0.5,
-        );
-        p.galley(text_pos, paint_galley, fg);
+        let text_pos = pos2(rect.left() + pad.x, rect.center().y - galley.size().y * 0.5);
+        p.galley(text_pos, galley, fg);
     }
 
     resp
@@ -1687,20 +1671,18 @@ pub fn undo_text_button(
     t: &CustomThemeConfig,
 ) -> Response {
     let accent = accent_color(t);
-    let probe_galley =
-        egui::WidgetText::from(egui::RichText::new(label).size(font_size).color(base_color))
-            .into_galley(
-                ui,
-                Some(TextWrapMode::Extend),
-                f32::INFINITY,
-                egui::TextStyle::Button,
-            );
+    let galley = egui::WidgetText::from(egui::RichText::new(label).size(font_size)).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
 
     let pad_x = 4.0_f32;
     let icon_w = 12.0_f32;
     let gap = 5.0_f32;
-    let width = (pad_x * 2.0 + icon_w + gap + probe_galley.size().x).ceil();
-    let height = (probe_galley.size().y + 4.0).ceil().max(20.0);
+    let width = (pad_x * 2.0 + icon_w + gap + galley.size().x).ceil();
+    let height = (galley.size().y + 4.0).ceil().max(20.0);
 
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     if resp.hovered() {
@@ -1710,17 +1692,6 @@ pub fn undo_text_button(
     if ui.is_rect_visible(rect) {
         let p = ui.painter_at(rect);
         let fg = if resp.hovered() { accent } else { base_color };
-        let galley = if resp.hovered() {
-            egui::WidgetText::from(egui::RichText::new(label).size(font_size).color(fg))
-                .into_galley(
-                    ui,
-                    Some(TextWrapMode::Extend),
-                    f32::INFINITY,
-                    egui::TextStyle::Button,
-                )
-        } else {
-            probe_galley
-        };
 
         let cx = rect.left() + pad_x + icon_w * 0.5 + 0.5;
         let cy = rect.center().y + 0.5;
@@ -1735,8 +1706,9 @@ pub fn undo_text_button(
             pts.push(pos2(cx + r * a.cos(), cy + r * a.sin()));
         }
         let icon_stroke = Stroke::new(1.4_f32, fg);
-        p.add(Shape::line(pts.clone(), icon_stroke));
-        if let Some(&tip) = pts.last() {
+        let tip = pts.last().copied();
+        p.add(Shape::line(pts, icon_stroke));
+        if let Some(tip) = tip {
             p.line_segment([tip, pos2(tip.x + 3.2, tip.y - 1.4)], icon_stroke);
             p.line_segment([tip, pos2(tip.x - 0.9, tip.y - 3.4)], icon_stroke);
         }

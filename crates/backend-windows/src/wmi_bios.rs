@@ -7,7 +7,7 @@ use omvix_core::{OmvixError, Result, WmiProbeEntry};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use windows::core::{IUnknown, Interface, VARIANT};
+use windows::core::{IUnknown, Interface, BSTR, VARIANT};
 use windows::Win32::System::Wmi::IWbemClassObject;
 
 const SIGN_SECU: [u8; 4] = [0x53, 0x45, 0x43, 0x55]; // "SECU"
@@ -84,7 +84,7 @@ pub struct HpWmiBios {
     hpq_bintm_class: IWbemClassObject,
     hpq_bdata_in_class: IWbemClassObject,
     conn: WmiConnection,
-    instance_relpath: String,
+    instance_relpath_bstr: BSTR,
 }
 
 impl HpWmiBios {
@@ -148,11 +148,12 @@ impl HpWmiBios {
             );
         }
 
+        let instance_relpath_bstr = BSTR::from(instance_relpath.as_str());
         Ok(Self {
             hpq_bintm_class,
             hpq_bdata_in_class,
             conn,
-            instance_relpath,
+            instance_relpath_bstr,
         })
     }
 
@@ -224,7 +225,7 @@ impl HpWmiBios {
 
         let out_params = self
             .conn
-            .exec_method(&self.instance_relpath, method_name, Some(&in_params))?
+            .exec_method_bstr(&self.instance_relpath_bstr, method_name, Some(&in_params))?
             .ok_or_else(|| {
                 OmvixError::WmiUnavailable(format!("{method_name} returned no OutParams"))
             })?;
@@ -239,17 +240,19 @@ impl HpWmiBios {
         let data = get_u8_array(&out_data, "Data").unwrap_or_default();
         let elapsed_ms = start.elapsed().as_millis() as u64;
 
-        let preview = format_hex_preview(&data, 32);
-        tracing::debug!(
-            cmd = %format!("0x{command:X}"),
-            cmd_type = %format!("0x{command_type:X}"),
-            in_len = payload.len(),
-            method = method_name,
-            rc = return_code,
-            elapsed_ms,
-            data_preview = %preview,
-            "HP WMI BIOS call completed"
-        );
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let preview = format_hex_preview(&data, 32);
+            tracing::debug!(
+                cmd = %format!("0x{command:X}"),
+                cmd_type = %format!("0x{command_type:X}"),
+                in_len = payload.len(),
+                method = method_name,
+                rc = return_code,
+                elapsed_ms,
+                data_preview = %preview,
+                "HP WMI BIOS call completed"
+            );
+        }
 
         Ok(WmiBiosResponse {
             return_code,
@@ -339,11 +342,15 @@ pub fn describe_wmi_return_code(rc: u32) -> String {
 }
 
 pub fn format_hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(" ")
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len().saturating_mul(3));
+    for (idx, b) in bytes.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let _ = write!(out, "{b:02X}");
+    }
+    out
 }
 
 fn format_hex_preview(bytes: &[u8], limit: usize) -> String {

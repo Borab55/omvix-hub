@@ -1,6 +1,17 @@
 use crate::wmi_com::{get_string, get_u32, get_u32_array, WmiConnection};
 use omvix_core::{ConflictServiceInfo, Result, SecurityStatus, SystemIdentity};
+use std::sync::OnceLock;
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+use windows::Win32::System::Services::{
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus,
+    QUERY_SERVICE_CONFIGW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_QUERY_CONFIG,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOPPED,
+    SERVICE_STOP_PENDING,
+};
 use windows::Win32::UI::Shell::IsUserAnAdmin;
+
+static SYSTEM_IDENTITY_CACHE: OnceLock<SystemIdentity> = OnceLock::new();
 
 const MONITORED_SERVICES: &[(&str, &str)] = &[
     ("HPOmenCap", "HP HSA / OGH"),
@@ -31,6 +42,9 @@ pub fn is_fan_thermal_conflict_service(service_name: &str) -> bool {
 }
 
 pub fn collect_system_identity() -> Result<SystemIdentity> {
+    if let Some(cached) = SYSTEM_IDENTITY_CACHE.get() {
+        return Ok(cached.clone());
+    }
     let cim = WmiConnection::connect(r"root\CIMV2")?;
 
     let (manufacturer, model, system_family) = cim
@@ -91,7 +105,7 @@ pub fn collect_system_identity() -> Result<SystemIdentity> {
         })
         .unwrap_or_else(|| "Windows".to_string());
 
-    Ok(SystemIdentity {
+    let identity = SystemIdentity {
         manufacturer,
         model,
         system_family,
@@ -100,7 +114,9 @@ pub fn collect_system_identity() -> Result<SystemIdentity> {
         cpu_name,
         gpu_names,
         os_name,
-    })
+    };
+    let _ = SYSTEM_IDENTITY_CACHE.set(identity.clone());
+    Ok(identity)
 }
 
 /// Fast synchronous check (< 0.01 ms) of current process elevation.
@@ -127,11 +143,7 @@ pub fn collect_security_status() -> SecurityStatus {
         }
     }
 
-    let pawn_io_installed = crate::paths::program_files_dir()
-        .join("PawnIO")
-        .join("PawnIOUtil.exe")
-        .exists()
-        || check_pawnio_driver();
+    let pawn_io_installed = crate::pawnio::is_pawnio_driver_installed();
 
     let undervolt_note = if hvci_running || vbs_status == Some(2) {
         "VBS / Memory Integrity (HVCI) is active: direct ring-0 MSR undervolting (0x150) is blocked by the Windows hypervisor. WMI/Win32 thermal, fan, boost, and battery limit controls remain available.".to_string()
@@ -150,13 +162,16 @@ pub fn collect_security_status() -> SecurityStatus {
     }
 }
 
-fn check_pawnio_driver() -> bool {
-    let Ok(cim) = WmiConnection::connect(r"root\CIMV2") else {
-        return false;
-    };
-    cim.query("SELECT Name FROM Win32_SystemDriver WHERE Name LIKE '%PawnIO%'")
-        .map(|rows| !rows.is_empty())
-        .unwrap_or(false)
+struct ScHandleGuard(SC_HANDLE);
+
+impl Drop for ScHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseServiceHandle(self.0);
+            }
+        }
+    }
 }
 
 pub fn check_hp_wmi_classes() -> (bool, bool) {
@@ -170,32 +185,67 @@ pub fn check_hp_wmi_classes() -> (bool, bool) {
 }
 
 pub fn scan_conflict_services() -> Vec<ConflictServiceInfo> {
-    let Ok(cim) = WmiConnection::connect(r"root\CIMV2") else {
+    let Ok(scm_raw) =
+        (unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) })
+    else {
         return Vec::new();
     };
-    let Ok(rows) = cim.query("SELECT Name, DisplayName, State FROM Win32_Service") else {
-        return Vec::new();
-    };
-
+    let scm = ScHandleGuard(scm_raw);
     let mut found = Vec::new();
-    for row in rows {
-        let Some(name) = get_string(&row, "Name") else {
+
+    for &(name, category) in MONITORED_SERVICES {
+        let svc_w = HSTRING::from(name);
+        let Ok(svc_raw) = (unsafe {
+            OpenServiceW(
+                scm.0,
+                PCWSTR(svc_w.as_ptr()),
+                SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
+            )
+        }) else {
             continue;
         };
-        if let Some((_, category)) = MONITORED_SERVICES
-            .iter()
-            .find(|(target, _)| target.eq_ignore_ascii_case(&name))
+        let svc = ScHandleGuard(svc_raw);
+        let mut st = SERVICE_STATUS::default();
+        let status = if unsafe { QueryServiceStatus(svc.0, &mut st) }.is_ok() {
+            match st.dwCurrentState {
+                s if s == SERVICE_RUNNING => "Running".to_string(),
+                s if s == SERVICE_STOPPED => "Stopped".to_string(),
+                s if s == SERVICE_START_PENDING => "Start Pending".to_string(),
+                s if s == SERVICE_STOP_PENDING => "Stop Pending".to_string(),
+                other => format!("State({})", other.0),
+            }
+        } else {
+            "Unknown".to_string()
+        };
+
+        let mut needed = 0u32;
+        let _ = unsafe { QueryServiceConfigW(svc.0, None, 0, &mut needed) };
+        let mut display_name = name.to_string();
+        if needed >= std::mem::size_of::<QUERY_SERVICE_CONFIGW>() as u32
+            && unsafe { windows::Win32::Foundation::GetLastError() } == ERROR_INSUFFICIENT_BUFFER
         {
-            let display_name = get_string(&row, "DisplayName").unwrap_or_else(|| name.clone());
-            let status = get_string(&row, "State").unwrap_or_else(|| "Unknown".to_string());
-            found.push(ConflictServiceInfo {
-                service_name: name,
-                display_name,
-                status,
-                category: (*category).to_string(),
-            });
+            let mut buf = vec![0u8; needed as usize];
+            let cfg_ptr = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
+            if unsafe { QueryServiceConfigW(svc.0, Some(cfg_ptr), needed, &mut needed) }.is_ok() {
+                let disp_pwstr = unsafe { (*cfg_ptr).lpDisplayName };
+                if !disp_pwstr.is_null() {
+                    if let Ok(s) = unsafe { disp_pwstr.to_string() } {
+                        if !s.trim().is_empty() {
+                            display_name = s;
+                        }
+                    }
+                }
+            }
         }
+
+        found.push(ConflictServiceInfo {
+            service_name: name.to_string(),
+            display_name,
+            status,
+            category: category.to_string(),
+        });
     }
+
     found.sort_by(|a, b| a.service_name.cmp(&b.service_name));
     found
 }

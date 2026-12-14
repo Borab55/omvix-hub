@@ -5,6 +5,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en.json/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-14
+
+### Added
+- **Runtime Location & Mode Visibility (`omvix-core`, `omvix-windows`, `omvix-hub`):** Added `AppRuntimeMode` (`Installed`, `Portable`, `CustomLocation`), `current_exe_path` tracking in `InstalledCopyStatus`, and a dedicated **Runtime Location & Version** card in Settings with active version badge, mode badge, running binary path, and `Program Files` copy status.
+- **Portable Mode (`portable.flag`) (`omvix-core`, `omvix-windows`, `omvix-hub`):** When `portable.flag` exists next to `omvix-hub.exe`, routes `config.toml`, `crash_guard.json`, `battery_health_history.json`, and rotating logs to `<exe_dir>/data/` and `<exe_dir>/data/logs/`, skips `Program Files` copying & autostart repair, and reflects Portable status cleanly in Settings.
+- **Inno Setup Installer & Full Uninstaller Cleanup (`installer/omvix-hub.iss`, `omvix-windows`, `omvix-hub`, `.github/workflows/release.yml`):** Added Inno Setup script producing `OmvixHub-vX.Y.Z-Setup.exe` (safe stop/restart of running instances and `OmvixBatteryService`, optional no-UAC elevated autostart via `--register-autostart`), added `--uninstall-cleanup` / `--purge-user-data` CLI cleanup invoked by `unins000.exe` (preserving user data on silent uninstalls), streamlined Installed-mode UI guidance, packaged `portable.flag` inside `omvix-hub-windows-x64.zip`, and automated installer builds in CI & Release workflows.
+- **Code Signing Readiness (`docs/CODE_SIGNING.md`, `installer/omvix-hub.iss`, `.github/workflows/release.yml`):** Documented SignPath.io (OSS) and Azure Trusted Signing setup, added opt-in conditional Authenticode signing steps before checksum generation (with non-blocking unsigned warning fallback), and wired conditional `SignTool` directives in `omvix-hub.iss`.
+- **WinGet 1.6.0 Manifest Templates & Sync Script (`packaging/winget/`, `scripts/update-winget-manifest.ps1`, `.github/workflows/`):** Added `Borab55.OmvixHub` multi-manifest YAML files (`en-US` & `tr-TR`), automated version/URL/SHA-256 stamping & validation script, PR CI checks, and release artifact generation.
+
+### Security & Performance
+- **Core & CLI Hardening and Zero-Alloc Hot Paths (`omvix-core`, `omvix-cli`):** Enforced bounded I/O reads, reparse-point safety checks, and unique temp-file atomic writes across config/crash-guard/history/logging/support bundles; fixed single-pass theme share-code parsing and shell-chaining command validation; eliminated per-tick allocations in thermal/fan/overlay/CSV/i18n (`I18n::t -> &str`) and hardened CLI diagnostics export.
+- **Windows Backend Hardening & Telemetry Caching (`omvix-windows`):** Replaced bare shell invocations with Shell API helpers (`paths.rs`) and strict directory/reparse confinement (`security_fs.rs`, `uninstall.rs`, `autostart.rs`, `updater.rs`, `battery_service.rs`, `unelevated.rs`); closed the `apply_staged_update` TOCTOU window and enforced fail-closed ProgramData ACLs; cached WMI/PnP/battery/identity lookups, added kernel-level ETW event filtering (`etw_fps.rs`) with aligned buffers, and introduced zero-clone cached GDI drawing in `overlay_hud.rs` and `notifications.rs`.
+- **Desktop App & UI Hardening and Rendering Optimization (`omvix-hub`):** Enforced process-verified window activation and safe main-thread async show calls, hardened startup ordering and crash-guard recovery flags, offloaded heavy diagnostics/support-bundle/custom-command/update operations off the worker tick loop, and eliminated per-frame allocations in UI charts, `Galley` layouts, and hidden background ticks.
+- **Installer, WinGet, CI/CD, Linux & Dependency Hardening (`installer/`, `packaging/`, `scripts/`, `.github/workflows/`, `omvix-linux`, `Cargo.toml`):** Locked Inno Setup target directory (`{autopf}\OmvixHub`), hardened service stop/retry and `.update_staging` cleanup, hardened `update-winget-manifest.ps1` (SemVer 2.0.0, UTC calendar validation, atomic writes, `$` escaping) and installer manifest (`ElevationRequirement`, `/SP-`), scoped CI/Release workflow permissions, removed `run:` output interpolations, added post-signing Authenticode verification, capped Linux DMI/UID reads, and trimmed unused default Cargo crate features.
+
 ## [0.8.1] - 2026-12-12
 
 ### Added

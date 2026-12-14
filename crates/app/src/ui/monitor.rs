@@ -23,7 +23,7 @@ pub fn render(
 
     if st.thermal_guard_active {
         card_frame(t).show(ui, |ui| {
-            status_badge(ui, &i18n.t("monitor.thermal_guard_active"), status_err(t));
+            status_badge(ui, i18n.t("monitor.thermal_guard_active"), status_err(t));
         });
         ui.add_space(6.0);
     }
@@ -138,8 +138,7 @@ pub fn render(
                 ui.horizontal_wrapped(|ui| {
                     if st.pawnio_installing {
                         ui.weak(i18n.t("monitor.installing_pawnio"));
-                    } else if pill_button(ui, &i18n.t("monitor.install_pawnio"), true, t).clicked()
-                    {
+                    } else if pill_button(ui, i18n.t("monitor.install_pawnio"), true, t).clicked() {
                         on_cmd(WorkerCommand::InstallPawnIo);
                     }
                 });
@@ -152,7 +151,7 @@ pub fn render(
             ui.horizontal_wrapped(|ui| {
                 section_title(ui, i18n.t("dashboard.gpu"), t);
                 if st.telemetry.gpu_sleeping {
-                    status_badge(ui, &i18n.t("monitor.gpu_sleeping_badge"), sleep_color)
+                    status_badge(ui, i18n.t("monitor.gpu_sleeping_badge"), sleep_color)
                         .on_hover_text(i18n.t("monitor.gpu_sleeping_tooltip"));
                 } else {
                     if let Some(pstate) = &st.telemetry.gpu_pstate {
@@ -177,7 +176,7 @@ pub fn render(
                         None if st.telemetry.gpu_name.is_some() => {
                             status_badge(
                                 ui,
-                                &i18n.t("monitor.no_throttle"),
+                                i18n.t("monitor.no_throttle"),
                                 crate::theme::status_ok(t),
                             )
                             .on_hover_text(i18n.t("monitor.no_throttle_tooltip"));
@@ -347,10 +346,6 @@ pub fn render(
     // Graph 1: Temperature (°C)
     card_frame(t).show(ui, |ui| {
         section_title(ui, i18n.t("monitor.graph_temperature"), t);
-        let cpu_pts: Vec<(f64, f32)> = st.cpu_temp_history.iter().copied().collect();
-        let chassis_pts: Vec<(f64, f32)> = st.chassis_temp_history.iter().copied().collect();
-        let gpu_pts: Vec<(f64, f32)> = st.gpu_temp_history.iter().copied().collect();
-
         telemetry_area_chart(
             ui,
             175.0,
@@ -362,21 +357,21 @@ pub fn render(
                     name: "CPU",
                     color: Color32::from_rgb(245, 158, 11),
                     unit: "°C",
-                    points: &cpu_pts,
+                    points: &st.cpu_temp_history,
                     fill_alpha: 34,
                 },
                 ChartSeries {
                     name: "GPU",
                     color: accent,
                     unit: "°C",
-                    points: &gpu_pts,
+                    points: &st.gpu_temp_history,
                     fill_alpha: 30,
                 },
                 ChartSeries {
-                    name: &i18n.t("cockpit.chassis_short"),
+                    name: i18n.t("cockpit.chassis_short"),
                     color: Color32::from_rgb(160, 165, 175),
                     unit: "°C",
-                    points: &chassis_pts,
+                    points: &st.chassis_temp_history,
                     fill_alpha: 20,
                 },
             ],
@@ -389,10 +384,6 @@ pub fn render(
     // Graph 2: Utilization (%)
     card_frame(t).show(ui, |ui| {
         section_title(ui, i18n.t("monitor.graph_usage"), t);
-        let cpu_pts: Vec<(f64, f32)> = st.cpu_usage_history.iter().copied().collect();
-        let gpu_pts: Vec<(f64, f32)> = st.gpu_load_history.iter().copied().collect();
-        let ram_pts: Vec<(f64, f32)> = st.ram_usage_history.iter().copied().collect();
-
         telemetry_area_chart(
             ui,
             175.0,
@@ -404,21 +395,21 @@ pub fn render(
                     name: "CPU",
                     color: Color32::from_rgb(34, 197, 94),
                     unit: "%",
-                    points: &cpu_pts,
+                    points: &st.cpu_usage_history,
                     fill_alpha: 32,
                 },
                 ChartSeries {
                     name: "GPU",
                     color: accent,
                     unit: "%",
-                    points: &gpu_pts,
+                    points: &st.gpu_load_history,
                     fill_alpha: 28,
                 },
                 ChartSeries {
                     name: "RAM",
                     color: Color32::from_rgb(168, 85, 247),
                     unit: "%",
-                    points: &ram_pts,
+                    points: &st.ram_usage_history,
                     fill_alpha: 16,
                 },
             ],
@@ -431,10 +422,6 @@ pub fn render(
     // Graph 3: Power (W)
     card_frame(t).show(ui, |ui| {
         section_title(ui, i18n.t("monitor.graph_power"), t);
-        let cpu_pwr: Vec<(f64, f32)> = st.cpu_power_history.iter().copied().collect();
-        let gpu_pwr: Vec<(f64, f32)> = st.gpu_power_history.iter().copied().collect();
-        let bat_pwr: Vec<(f64, f32)> = st.battery_power_history.iter().copied().collect();
-
         telemetry_area_chart(
             ui,
             175.0,
@@ -446,21 +433,21 @@ pub fn render(
                     name: "CPU",
                     color: Color32::from_rgb(249, 115, 22),
                     unit: "W",
-                    points: &cpu_pwr,
+                    points: &st.cpu_power_history,
                     fill_alpha: 34,
                 },
                 ChartSeries {
                     name: "GPU",
                     color: accent,
                     unit: "W",
-                    points: &gpu_pwr,
+                    points: &st.gpu_power_history,
                     fill_alpha: 28,
                 },
                 ChartSeries {
                     name: "Bat",
                     color: Color32::from_rgb(34, 197, 94),
                     unit: "W",
-                    points: &bat_pwr,
+                    points: &st.battery_power_history,
                     fill_alpha: 18,
                 },
             ],

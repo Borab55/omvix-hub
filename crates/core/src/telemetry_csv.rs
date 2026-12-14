@@ -64,7 +64,7 @@ fn push_opt_disp<T: std::fmt::Display>(out: &mut String, val: Option<T>) {
 }
 
 pub fn format_telemetry_csv(rows: &[TelemetryCsvRow]) -> String {
-    let mut out = String::with_capacity(256 + rows.len() * 96);
+    let mut out = String::with_capacity(256 + rows.len() * 128);
     out.push_str(
         "timestamp_utc,elapsed_s,cpu_usage_pct,cpu_temp_c,chassis_temp_c,cpu_power_w,gpu_sleeping,gpu_usage_pct,gpu_temp_c,gpu_power_w,ram_used_gb,ram_total_gb,fan1_rpm,fan2_rpm,battery_pct,battery_rate_w,ac_connected\n",
     );
@@ -73,8 +73,7 @@ pub fn format_telemetry_csv(rows: &[TelemetryCsvRow]) -> String {
         let _ = write!(
             out,
             "{},{:.2},",
-            r.timestamp_utc
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            r.timestamp_utc.format("%Y-%m-%dT%H:%M:%S%.3fZ"),
             r.elapsed_s
         );
         push_opt_f32(&mut out, r.cpu_usage_pct, 1);

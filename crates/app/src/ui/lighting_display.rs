@@ -37,9 +37,9 @@ pub fn render(
             let mut next_enabled = cfg.lighting.enabled;
             if section_toggle_button(
                 ui,
-                &i18n.t("lighting.keyboard"),
+                i18n.t("lighting.keyboard"),
                 &mut next_enabled,
-                &i18n.t("common.enabled"),
+                i18n.t("common.enabled"),
                 t,
             )
             .changed()
@@ -56,7 +56,7 @@ pub fn render(
                 KeyboardType::PerKeyRgb => i18n.t("lighting.type_per_key"),
                 KeyboardType::Unknown => i18n.t("battery.mode_unknown"),
             };
-            status_badge(ui, &kbd_label, accent);
+            status_badge(ui, kbd_label, accent);
         });
 
         ui.add_space(6.0);
@@ -152,7 +152,7 @@ pub fn render(
                             &prof.zones,
                             is_active,
                             four_zone,
-                            &del_tip,
+                            del_tip,
                             t,
                         ) {
                             SavedChipAction::Apply => apply_prof = Some(prof.clone()),
@@ -171,7 +171,7 @@ pub fn render(
                             cfg.lighting.active_profile_id = None;
                         }
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     }
                 }
             });
@@ -220,7 +220,7 @@ pub fn render(
                     cfg.lighting.custom_profiles.push(prof.clone());
                     draft.profile_name.clear();
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     let mut next_light = cfg.lighting.clone();
                     apply_lighting_profile_to(&mut next_light, &prof);
                     on_cmd(WorkerCommand::ApplyLightingConfig(next_light));

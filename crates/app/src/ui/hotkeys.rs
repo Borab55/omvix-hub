@@ -221,9 +221,9 @@ pub fn render(
         ui.horizontal_wrapped(|ui| {
             if section_toggle_button(
                 ui,
-                &i18n.t("hotkeys.omen_key"),
+                i18n.t("hotkeys.omen_key"),
                 &mut cfg.hotkeys.capture_omen_key,
-                &i18n.t("common.enabled"),
+                i18n.t("common.enabled"),
                 t,
             )
             .changed()
@@ -251,7 +251,7 @@ pub fn render(
                     .changed()
                 {
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                 }
             }
 
@@ -265,25 +265,30 @@ pub fn render(
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(i18n.t("hotkeys.custom_command"));
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut cfg.hotkeys.custom_command)
-                                .desired_width(210.0)
-                                .clip_text(true),
-                        )
-                        .changed()
-                    {
+                    let cmd_resp = ui.add(
+                        egui::TextEdit::singleline(&mut cfg.hotkeys.custom_command)
+                            .desired_width(210.0)
+                            .clip_text(true),
+                    );
+                    let dirty_id = ui.make_persistent_id("hotkeys_custom_cmd_dirty");
+                    let was_dirty: bool =
+                        ui.ctx().data_mut(|d| d.get_temp(dirty_id)).unwrap_or(false);
+                    if cmd_resp.changed() {
+                        ui.ctx().data_mut(|d| d.insert_temp(dirty_id, true));
+                    }
+                    if (was_dirty || cmd_resp.changed()) && cmd_resp.lost_focus() {
+                        ui.ctx().data_mut(|d| d.remove::<bool>(dirty_id));
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     }
                     let cmd_trimmed = cfg.hotkeys.custom_command.trim();
                     let cmd_valid =
                         !cmd_trimmed.is_empty() && is_valid_custom_command_syntax(cmd_trimmed);
                     if !cmd_trimmed.is_empty() {
                         if cmd_valid {
-                            status_badge(ui, &i18n.t("common.status_ok"), ok_c);
+                            status_badge(ui, i18n.t("common.status_ok"), ok_c);
                         } else {
-                            status_badge(ui, &i18n.t("common.status_error"), err_c);
+                            status_badge(ui, i18n.t("common.status_error"), err_c);
                         }
                     }
                     if ui
@@ -298,19 +303,24 @@ pub fn render(
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.label(i18n.t("hotkeys.custom_args"));
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut cfg.hotkeys.custom_args)
-                                .desired_width(210.0)
-                                .clip_text(true),
-                        )
-                        .changed()
-                    {
+                    let args_resp = ui.add(
+                        egui::TextEdit::singleline(&mut cfg.hotkeys.custom_args)
+                            .desired_width(210.0)
+                            .clip_text(true),
+                    );
+                    let dirty_id = ui.make_persistent_id("hotkeys_custom_args_dirty");
+                    let was_dirty: bool =
+                        ui.ctx().data_mut(|d| d.get_temp(dirty_id)).unwrap_or(false);
+                    if args_resp.changed() {
                         cfg.hotkeys
                             .custom_args
                             .retain(|c| !matches!(c, '\0' | '\r' | '\n'));
+                        ui.ctx().data_mut(|d| d.insert_temp(dirty_id, true));
+                    }
+                    if (was_dirty || args_resp.changed()) && args_resp.lost_focus() {
+                        ui.ctx().data_mut(|d| d.remove::<bool>(dirty_id));
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     }
                 });
                 ui.weak(RichText::new(i18n.t("hotkeys.custom_command_hint")).size(11.0));
@@ -334,7 +344,7 @@ pub fn render(
                     (i18n.t("common.status_error"), err_c)
                 }
             };
-            status_badge(ui, &badge_text, badge_color);
+            status_badge(ui, badge_text, badge_color);
             if let HotkeyBindStatus::Bound(combo) = bind_status {
                 ui.weak(combo);
             }
@@ -352,7 +362,8 @@ pub fn render(
                     on_rebind_hotkeys();
                 }
                 ShortcutCaptureResult::RejectedNeedsModifier(_) => {
-                    draft.capture_error = Some(i18n.t("hotkeys.modifier_required_hint"));
+                    draft.capture_error =
+                        Some(i18n.t("hotkeys.modifier_required_hint").to_string());
                 }
                 ShortcutCaptureResult::Cancelled => {
                     draft.capturing_shortcut = false;
@@ -367,9 +378,12 @@ pub fn render(
 
         ui.horizontal_wrapped(|ui| {
             let display_text = if draft.capturing_shortcut {
-                live_preview.unwrap_or_else(|| i18n.t("hotkeys.recording_prompt"))
+                live_preview
+                    .as_deref()
+                    .unwrap_or_else(|| i18n.t("hotkeys.recording_prompt"))
+                    .to_string()
             } else if cfg.hotkeys.global_toggle_shortcut.trim().is_empty() {
-                i18n.t("hotkeys.not_set")
+                i18n.t("hotkeys.not_set").to_string()
             } else {
                 cfg.hotkeys.global_toggle_shortcut.trim().to_string()
             };
@@ -416,7 +430,7 @@ pub fn render(
             } else {
                 i18n.t("hotkeys.record_btn")
             };
-            if pill_button(ui, &record_label, draft.capturing_shortcut, t).clicked() {
+            if pill_button(ui, record_label, draft.capturing_shortcut, t).clicked() {
                 draft.capturing_shortcut = !draft.capturing_shortcut;
                 draft.capture_error = None;
             }
@@ -434,9 +448,9 @@ pub fn render(
             #[cfg(windows)]
             if !cfg.hotkeys.global_toggle_shortcut.trim().is_empty() {
                 if parse_shortcut(&cfg.hotkeys.global_toggle_shortcut).is_ok() {
-                    status_badge(ui, &i18n.t("common.status_ok"), ok_c);
+                    status_badge(ui, i18n.t("common.status_ok"), ok_c);
                 } else {
-                    status_badge(ui, &i18n.t("common.status_error"), err_c);
+                    status_badge(ui, i18n.t("common.status_error"), err_c);
                 }
             }
         });

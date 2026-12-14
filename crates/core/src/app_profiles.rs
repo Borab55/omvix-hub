@@ -259,10 +259,14 @@ impl AppProfileEngine {
             return AppProfileTransition::None;
         }
 
-        let matched = cfg
-            .rules
-            .iter()
-            .find(|r| r.enabled && running_exes_lower.contains(&r.exe_name.to_ascii_lowercase()));
+        let matched = cfg.rules.iter().find(|r| {
+            r.enabled
+                && if r.exe_name.bytes().all(|b| !b.is_ascii_uppercase()) {
+                    running_exes_lower.contains(&r.exe_name)
+                } else {
+                    running_exes_lower.contains(&r.exe_name.to_ascii_lowercase())
+                }
+        });
 
         if let Some(rule) = matched {
             self.exit_miss_count = 0;

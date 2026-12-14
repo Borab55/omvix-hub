@@ -1,4 +1,4 @@
-# Omvix Hub (`v0.8.1`)
+# Omvix Hub (`v0.9.0`)
 
 **HP Victus & OMEN** dizüstü bilgisayarlar için **Rust** ile geliştirilmiş; hafif, telemetrisiz (sıfır telemetry/bulut bağlantısı), güvenli donanım koruma katmanlarına sahip performans, bağımsız CPU/GPU fan, batarya sağlığı, klavye aydınlatma ve ekran kontrol merkezi.
 
@@ -33,8 +33,20 @@
 
 ## Kurulum ve İlk Çalıştırma (Nasıl Kullanılır?)
 
-### 1. İndirme
-[GitHub Releases](https://github.com/Borab55/omvix-hub/releases) sayfasından son sürüm ZIP arşivini indirin ve sabit bir klasöre çıkarın (örneğin `C:\Apps\OmvixHub\`). Arşiv tek başına taşınabilir (portable) `omvix-hub.exe` ve `omvix-cli.exe` içerir; ek DLL veya runtime kurulumu gerekmez.
+### 1. İndirme Seçenekleri
+[GitHub Releases](https://github.com/Borab55/omvix-hub/releases) sayfasından ihtiyacınıza göre iki dağıtımdan birini seçebilirsiniz:
+
+- **Windows Kurulum Dosyası (`OmvixHub-vX.Y.Z-Setup.exe` — Önerilen):**
+  - `C:\Program Files\OmvixHub\` altına `omvix-hub.exe`, `omvix-cli.exe` ve belgeleri kurar; Başlat Menüsü kısayolu ve isteğe bağlı Masaüstü kısayolu oluşturur.
+  - İsteğe bağlı *"Windows ile yönetici olarak başlat (UAC onayı sormadan)"* göreviyle oturum açılışında zamanlanmış görev (`--register-autostart`) kurabilir.
+  - Windows **Ayarlar > Uygulamalar** (`unins000.exe`) üzerinden kaldırıldığında arka plan servisini (`OmvixBatteryService`), Zamanlanmış Görevi, `HKCU\Run` kaydını ve `C:\ProgramData\OmvixHub` klasörünü temizler; etkileşimli kaldırmada ayarları/logları da silmek isteyip istemediğinizi sorar (sessiz kaldırmada kullanıcı verisini korur).
+- **Taşınabilir Sürüm (`omvix-hub-windows-x64.zip` / `portable.flag`):**
+  - Arşiv hazır `portable.flag` dosyası içerir. İstediğiniz klasöre çıkarıp çalıştırdığınızda ayarlar (`config.toml`), çökme koruması, batarya geçmişi ve loglar `%APPDATA%`/`%LOCALAPPDATA%` yerine doğrudan uygulamanın yanındaki `data/` ve `data/logs/` klasörlerinde saklanır; `Program Files` kopyalama ve oto-başlatma onarımı devre dışı kalır.
+- **WinGet (Şablon Hazır — `packaging/winget/`):**
+  - `microsoft/winget-pkgs` şeması (`1.6.0`) ile uyumlu manifestler [`packaging/winget/`](packaging/winget/) altında yer alır (`scripts/update-winget-manifest.ps1` ile sürüm/SHA-256 otomatik güncellenir; resmi `winget-pkgs` kabulünden sonra `winget install Borab55.OmvixHub` ile kurulabilir).
+
+> [!TIP]
+> **Ayarlar -> Genel** altındaki **Çalışma Konumu ve Sürüm** kartından uygulamanın `Kurulu (Program Files)`, `Taşınabilir (Portable)` veya `Özel Konum` modunu, çalışan `.exe` yolunu ve `Program Files` kopyasının güncelliğini her an görebilirsiniz. Kod imzalama (`SignPath.io` / `Azure Trusted Signing`) hazırlığı için [`docs/CODE_SIGNING.md`](docs/CODE_SIGNING.md) belgesine bakabilirsiniz.
 
 ### 2. İlk Çalıştırma ve Yönetici İzni
 1. `omvix-hub.exe` dosyasını **Yönetici Olarak Çalıştır** seçeneğiyle başlatın (HP WMI BIOS donanım kontrolleri Windows'ta Yönetici yetkisi gerektirir).
@@ -160,10 +172,10 @@ omvix-cli.exe battery auto
 
 | Tür | Konum |
 | :--- | :--- |
-| **Kullanıcı Ayarları (`config.toml`)** | `%APPDATA%\OmvixHub\config.toml` |
-| **Çökme Koruması (`crash_guard.json`)** | `%APPDATA%\OmvixHub\crash_guard.json` |
-| **Pil Sağlığı Geçmişi** | `%APPDATA%\OmvixHub\battery_history.json` |
-| **Uygulama Logları (Dönen Dosyalar)** | `%LOCALAPPDATA%\OmvixHub\logs\omvix.log` (`omvix.1.log` ...) |
+| **Kullanıcı Ayarları (`config.toml`)** | `%APPDATA%\OmvixHub\config.toml` *(Portable modda `<exe>\data\config.toml`)* |
+| **Çökme Koruması (`crash_guard.json`)** | `%APPDATA%\OmvixHub\crash_guard.json` *(Portable modda `<exe>\data\crash_guard.json`)* |
+| **Pil Sağlığı Geçmişi** | `%APPDATA%\OmvixHub\battery_health_history.json` *(Portable modda `<exe>\data\battery_health_history.json`)* |
+| **Uygulama Logları (Dönen Dosyalar)** | `%LOCALAPPDATA%\OmvixHub\logs\omvix.log` *(Portable modda `<exe>\data\logs\omvix.log`)* |
 | **Arka Plan Servis Konumu** | `C:\Program Files\OmvixHub\` ve `C:\ProgramData\OmvixHub\` |
 
 ### Acil Kurtarma Adımları

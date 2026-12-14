@@ -18,7 +18,7 @@ pub const MAX_UPDATE_BINARY_BYTES: u64 = 100 * 1024 * 1024;
 /// certificate whose `Subject` differs is rejected.
 pub const PINNED_SIGNER_SUBJECT: Option<&str> = None;
 
-/// Pure-Rust FIPS 180-4 SHA-256 digest (lowercase hex), avoiding external dependencies or DLLs.
+/// Pure-Rust FIPS 180-4 SHA-256 digest (lowercase hex), streaming 64-byte blocks in place with zero heap allocation.
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -37,18 +37,9 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0x5be0cd19,
     ];
 
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.as_chunks::<64>().0 {
+    let compress = |state: &mut [u32; 8], block: &[u8; 64]| {
         let mut w = [0u32; 64];
-        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
@@ -60,7 +51,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
                 .wrapping_add(s1);
         }
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *state;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -84,9 +75,26 @@ pub fn sha256_hex(data: &[u8]) -> String {
         }
 
         let delta = [a, b, c, d, e, f, g, hh];
-        for (slot, val) in h.iter_mut().zip(delta) {
+        for (slot, val) in state.iter_mut().zip(delta) {
             *slot = slot.wrapping_add(val);
         }
+    };
+
+    let (full_blocks, rem) = data.as_chunks::<64>();
+    for block in full_blocks {
+        compress(&mut h, block);
+    }
+
+    let mut tail = [0u8; 128];
+    let rem_len = rem.len();
+    tail[..rem_len].copy_from_slice(rem);
+    tail[rem_len] = 0x80;
+    let total_tail_len = if rem_len + 1 + 8 <= 64 { 64 } else { 128 };
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    tail[total_tail_len - 8..total_tail_len].copy_from_slice(&bit_len.to_be_bytes());
+    let (tail_blocks, _) = tail[..total_tail_len].as_chunks::<64>();
+    for block in tail_blocks {
+        compress(&mut h, block);
     }
 
     let mut hex = String::with_capacity(64);
@@ -436,16 +444,66 @@ struct RawAsset {
     size: u64,
 }
 
+fn is_safe_asset_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains(['/', '\\', ':'])
+        && !trimmed.contains("..")
+        && !trimmed.chars().any(|c| c.is_control())
+}
+
+fn validate_release_html_url(url: &str) -> Result<()> {
+    validate_github_release_url(url)?;
+    let lower = url.trim().to_ascii_lowercase();
+    let expected = format!(
+        "https://github.com/{}/{}/releases",
+        GITHUB_OWNER.to_ascii_lowercase(),
+        GITHUB_REPO.to_ascii_lowercase()
+    );
+    if lower == expected || lower.starts_with(&format!("{expected}/tag/")) {
+        Ok(())
+    } else {
+        Err(OmvixError::Config(format!(
+            "Release html_url must point to pinned GitHub releases page: {url}"
+        )))
+    }
+}
+
+fn validate_release_download_url(url: &str) -> Result<()> {
+    validate_github_release_url(url)?;
+    let lower = url.trim().to_ascii_lowercase();
+    let expected_prefix = format!(
+        "https://github.com/{}/{}/releases/download/",
+        GITHUB_OWNER.to_ascii_lowercase(),
+        GITHUB_REPO.to_ascii_lowercase()
+    );
+    if lower.starts_with(&expected_prefix) && lower.len() > expected_prefix.len() {
+        Ok(())
+    } else {
+        Err(OmvixError::Config(format!(
+            "Release asset download URL must point to pinned repo /releases/download/: {url}"
+        )))
+    }
+}
+
 fn is_hub_exe_asset(name: &str) -> bool {
+    if !is_safe_asset_name(name) {
+        return false;
+    }
     let lower = name.to_ascii_lowercase();
     lower.starts_with("omvix-hub")
         && lower.ends_with(".exe")
         && !lower.contains("cli")
         && !lower.contains("service")
         && !lower.contains("svc")
+        && !lower.contains("setup")
+        && !lower.contains("installer")
 }
 
 fn is_hub_zip_asset(name: &str) -> bool {
+    if !is_safe_asset_name(name) {
+        return false;
+    }
     let lower = name.to_ascii_lowercase();
     lower.contains("omvix-hub") && lower.ends_with(".zip")
 }
@@ -474,7 +532,7 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo> {
     let html_url = if html_url_raw.trim().is_empty() {
         GITHUB_RELEASES_PAGE_URL.to_string()
     } else {
-        validate_github_release_url(html_url_raw.trim())?;
+        validate_release_html_url(html_url_raw.trim())?;
         html_url_raw.trim().to_string()
     };
 
@@ -501,10 +559,10 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo> {
             selected_bin.size
         )));
     }
-    validate_github_release_url(&selected_bin.browser_download_url)?;
+    validate_release_download_url(&selected_bin.browser_download_url)?;
 
     let binary_asset = ReleaseAsset {
-        name: selected_bin.name.clone(),
+        name: selected_bin.name.trim().to_string(),
         download_url: selected_bin.browser_download_url.clone(),
         size_bytes: selected_bin.size,
     };
@@ -512,31 +570,40 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo> {
     let selected_checksum = raw
         .assets
         .iter()
+        .filter(|a| is_safe_asset_name(&a.name))
         .find(|a| a.name.eq_ignore_ascii_case("sha256sums.txt"))
         .or_else(|| {
             raw.assets
                 .iter()
+                .filter(|a| is_safe_asset_name(&a.name))
                 .find(|a| a.name.eq_ignore_ascii_case("sha256sums"))
         })
         .or_else(|| {
             raw.assets
                 .iter()
+                .filter(|a| is_safe_asset_name(&a.name))
                 .find(|a| a.name.eq_ignore_ascii_case("checksums.txt"))
         })
         .or_else(|| {
             let exact_sha = format!("{}.sha256", selected_bin.name);
             let exact_sha_txt = format!("{}.sha256.txt", selected_bin.name);
-            raw.assets.iter().find(|a| {
-                a.name.eq_ignore_ascii_case(&exact_sha)
-                    || a.name.eq_ignore_ascii_case(&exact_sha_txt)
-            })
+            raw.assets
+                .iter()
+                .filter(|a| is_safe_asset_name(&a.name))
+                .find(|a| {
+                    a.name.eq_ignore_ascii_case(&exact_sha)
+                        || a.name.eq_ignore_ascii_case(&exact_sha_txt)
+                })
         })
         .or_else(|| {
-            raw.assets.iter().find(|a| {
-                let lower = a.name.to_ascii_lowercase();
-                (lower.ends_with(".sha256") || lower.ends_with(".sha256.txt"))
-                    && lower.contains("omvix-hub")
-            })
+            raw.assets
+                .iter()
+                .filter(|a| is_safe_asset_name(&a.name))
+                .find(|a| {
+                    let lower = a.name.to_ascii_lowercase();
+                    (lower.ends_with(".sha256") || lower.ends_with(".sha256.txt"))
+                        && lower.contains("omvix-hub")
+                })
         });
 
     let checksum_asset = if let Some(cs) = selected_checksum {
@@ -546,9 +613,9 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo> {
                 cs.size
             )));
         }
-        validate_github_release_url(&cs.browser_download_url)?;
+        validate_release_download_url(&cs.browser_download_url)?;
         Some(ReleaseAsset {
-            name: cs.name.clone(),
+            name: cs.name.trim().to_string(),
             download_url: cs.browser_download_url.clone(),
             size_bytes: cs.size,
         })
@@ -608,6 +675,7 @@ pub fn parse_sha256_manifest(manifest: &str, target_filename: &str) -> Option<St
         }
     }
 
+    let mut matched: Option<String> = None;
     for line in lines {
         let Some((hash_part, rest_part)) = line.split_once(char::is_whitespace) else {
             continue;
@@ -628,11 +696,18 @@ pub fn parse_sha256_manifest(manifest: &str, target_filename: &str) -> Option<St
             .unwrap_or(file_part)
             .trim();
         if !file_clean.is_empty() && file_clean.eq_ignore_ascii_case(target_base) {
-            return Some(hash_clean.to_ascii_lowercase());
+            let normalized = hash_clean.to_ascii_lowercase();
+            if let Some(prev) = &matched {
+                if *prev != normalized {
+                    return None;
+                }
+            } else {
+                matched = Some(normalized);
+            }
         }
     }
 
-    None
+    matched
 }
 
 pub fn evaluate_authenticode_signature(
@@ -644,9 +719,10 @@ pub fn evaluate_authenticode_signature(
         let subject = info.subject.as_deref().map(str::trim).unwrap_or("");
         let issuer = info.issuer.as_deref().map(str::trim).unwrap_or("");
         let thumbprint = info.thumbprint.as_deref().map(str::trim).unwrap_or("");
-        if subject.is_empty() || issuer.is_empty() {
+        if subject.is_empty() || issuer.is_empty() || thumbprint.is_empty() {
             return UpdateSignatureStatus::Rejected(
-                "Valid Authenticode signature is missing Subject or Issuer metadata".to_string(),
+                "Valid Authenticode signature is missing Subject, Issuer, or Thumbprint metadata"
+                    .to_string(),
             );
         }
         match pinned_subject.map(str::trim).filter(|s| !s.is_empty()) {
@@ -800,7 +876,7 @@ mod tests {
             "assets": [
                 {
                     "name": "omvix-hub-win-x64.zip",
-                    "browser_download_url": "https://objects.githubusercontent.com/assets/omvix-hub-win-x64.zip",
+                    "browser_download_url": "https://github.com/Borab55/omvix-hub/releases/download/v0.5.1/omvix-hub-win-x64.zip",
                     "size": 3000000
                 }
             ]
@@ -975,5 +1051,46 @@ mod tests {
             "https://github.com/borabozkus/hp-omen-hub-lite/releases?tag=v1&foo=bar"
         )
         .is_err());
+    }
+
+    #[test]
+    fn is_hub_exe_asset_excludes_setup_and_installer_binaries() {
+        assert!(is_hub_exe_asset("omvix-hub.exe"));
+        assert!(is_hub_exe_asset("omvix-hub-v0.8.2.exe"));
+        assert!(!is_hub_exe_asset("OmvixHub-v0.8.2-Setup.exe"));
+        assert!(!is_hub_exe_asset("omvix-hub-setup.exe"));
+        assert!(!is_hub_exe_asset("omvix-hub-installer.exe"));
+        assert!(!is_hub_exe_asset("omvix-cli.exe"));
+        assert!(!is_hub_exe_asset("omvix-battery-svc.exe"));
+        assert!(!is_hub_exe_asset("omvix-hub/../../evil.exe"));
+    }
+
+    #[test]
+    fn sha256_handles_two_block_padding_boundary_and_manifest_rejects_conflicts() {
+        // 56..63 bytes force 128-byte final padded block
+        let payload56 = vec![b'x'; 56];
+        assert_eq!(sha256_hex(&payload56).len(), 64);
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        let conflicting = format!("{h1}  omvix-hub.exe\n{h2}  omvix-hub.exe\n");
+        assert!(parse_sha256_manifest(&conflicting, "omvix-hub.exe").is_none());
+
+        let cdn_json = r#"{
+            "tag_name": "v0.5.1",
+            "draft": false,
+            "assets": [
+                {
+                    "name": "omvix-hub.exe",
+                    "browser_download_url": "https://objects.githubusercontent.com/attacker/omvix-hub.exe",
+                    "size": 3000000
+                }
+            ]
+        }"#;
+        assert!(parse_github_release_json(cdn_json).is_err());
     }
 }

@@ -55,13 +55,21 @@ pub fn running_process_names_lower() -> HashSet<String> {
         ..Default::default()
     };
 
+    let mut scratch = String::with_capacity(64);
     if unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok() {
         loop {
-            let name = extract_wide_nul_terminated(&entry.szExeFile)
-                .trim()
-                .to_ascii_lowercase();
-            if !name.is_empty() {
-                set.insert(name);
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            scratch.clear();
+            for ch in std::char::decode_utf16(entry.szExeFile[..end].iter().copied()) {
+                scratch.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
+            let trimmed = scratch.trim();
+            if !trimmed.is_empty() {
+                set.insert(trimmed.to_ascii_lowercase());
             }
             if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
                 break;

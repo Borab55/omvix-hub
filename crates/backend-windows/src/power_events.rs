@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -27,7 +28,8 @@ pub enum SystemPowerEvent {
 }
 
 pub struct PowerEventHandle {
-    thread_id: Option<u32>,
+    thread_id: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -37,7 +39,9 @@ impl PowerEventHandle {
     }
 
     fn signal_and_join(&mut self) {
-        if let Some(tid) = self.thread_id.take() {
+        self.stop.store(true, Ordering::Release);
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
             }
@@ -109,20 +113,23 @@ unsafe extern "system" fn power_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_QUERYENDSESSION {
-        return LRESULT(1);
-    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if msg == WM_QUERYENDSESSION {
+            return LRESULT(1);
+        }
 
-    if let Some(ev) = classify_power_message(msg, wparam.0) {
-        dispatch_power_event(ev);
-        return if msg == WM_POWERBROADCAST {
-            LRESULT(1)
-        } else {
-            LRESULT(0)
-        };
-    }
+        if let Some(ev) = classify_power_message(msg, wparam.0) {
+            dispatch_power_event(ev);
+            return if msg == WM_POWERBROADCAST {
+                LRESULT(1)
+            } else {
+                LRESULT(0)
+            };
+        }
 
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }))
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
 }
 
 /// Spawns a hidden top-level Win32 message window listening for Sleep, Modern Standby (S0ix),
@@ -136,9 +143,14 @@ where
         *guard = Some(Arc::new(on_event));
     }
 
-    let (tid_tx, tid_rx) = mpsc::channel::<Option<u32>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let thread_id = Arc::new(AtomicU32::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let tid_clone = Arc::clone(&thread_id);
+    let stop_clone = Arc::clone(&stop);
     let join = thread::spawn(move || {
         let tid = unsafe { GetCurrentThreadId() };
+        tid_clone.store(tid, Ordering::Release);
 
         let class_utf16: Vec<u16> = POWER_CLASS_NAME
             .encode_utf16()
@@ -180,12 +192,12 @@ where
             Ok(h) => h,
             Err(err) => {
                 tracing::warn!("Could not create power event listener window: {err}");
-                let _ = tid_tx.send(None);
+                let _ = ready_tx.send(());
                 return;
             }
         };
 
-        let _ = tid_tx.send(Some(tid));
+        let _ = ready_tx.send(());
 
         let notify_handle = unsafe {
             RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE)
@@ -200,7 +212,9 @@ where
         }
 
         let mut msg = MSG::default();
-        while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) }.0 > 0 {
+        while !stop_clone.load(Ordering::Acquire)
+            && unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) }.0 > 0
+        {
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -224,12 +238,10 @@ where
         tracing::debug!("Stopped Windows power event listener");
     });
 
-    let thread_id = tid_rx
-        .recv_timeout(Duration::from_millis(500))
-        .ok()
-        .flatten();
+    let _ = ready_rx.recv_timeout(Duration::from_millis(500));
     PowerEventHandle {
         thread_id,
+        stop,
         join: Some(join),
     }
 }

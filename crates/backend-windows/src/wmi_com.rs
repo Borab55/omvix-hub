@@ -15,7 +15,7 @@ use windows::Win32::System::Ole::{
     SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Variant::{
-    VariantToUInt32, VT_ARRAY, VT_I4, VT_TYPEMASK, VT_UI1, VT_UI4,
+    VariantToUInt32, VT_ARRAY, VT_BYREF, VT_I4, VT_TYPEMASK, VT_UI1, VT_UI4,
 };
 use windows::Win32::System::Wmi::{
     IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator,
@@ -259,9 +259,9 @@ impl WmiConnection {
         }
     }
 
-    pub fn exec_method(
+    pub fn exec_method_bstr(
         &self,
-        object_path: &str,
+        object_path: &BSTR,
         method_name: &str,
         in_params: Option<&IWbemClassObject>,
     ) -> Result<Option<IWbemClassObject>> {
@@ -269,7 +269,7 @@ impl WmiConnection {
             let mut out_params = None;
             self.services
                 .ExecMethod(
-                    &BSTR::from(object_path),
+                    object_path,
                     &BSTR::from(method_name),
                     WBEM_GENERIC_FLAG_TYPE(0),
                     None,
@@ -324,7 +324,10 @@ pub fn get_u32_array(obj: &IWbemClassObject, name: &str) -> Option<Vec<u32>> {
     unsafe {
         let vt = val.as_raw().Anonymous.Anonymous.vt;
         let elem_vt = vt & VT_TYPEMASK.0;
-        if (vt & VT_ARRAY.0) == 0 || (elem_vt != VT_I4.0 && elem_vt != VT_UI4.0) {
+        if (vt & VT_ARRAY.0) == 0
+            || (vt & VT_BYREF.0) != 0
+            || (elem_vt != VT_I4.0 && elem_vt != VT_UI4.0)
+        {
             return None;
         }
         let psa = val.as_raw().Anonymous.Anonymous.Anonymous.parray as *const SAFEARRAY;
@@ -356,7 +359,7 @@ pub fn get_u8_array(obj: &IWbemClassObject, name: &str) -> Option<Vec<u8>> {
     let val = get_property(obj, name)?;
     unsafe {
         let vt = val.as_raw().Anonymous.Anonymous.vt;
-        if (vt & VT_ARRAY.0) == 0 || (vt & VT_TYPEMASK.0) != VT_UI1.0 {
+        if (vt & VT_ARRAY.0) == 0 || (vt & VT_BYREF.0) != 0 || (vt & VT_TYPEMASK.0) != VT_UI1.0 {
             return None;
         }
         let psa = val.as_raw().Anonymous.Anonymous.Anonymous.parray as *const SAFEARRAY;

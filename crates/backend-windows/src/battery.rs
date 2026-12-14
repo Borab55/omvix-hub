@@ -1,7 +1,13 @@
 use crate::wmi_bios::{describe_wmi_return_code, format_hex, HpWmiBios, OutputSize};
 use crate::wmi_com::{get_u32, WmiConnection};
 use omvix_core::{BatteryChargeMode, BatteryLimitBackend, BatteryStatus, OmvixError, Result};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+
+const FULL_CHARGE_CACHE_TTL: Duration = Duration::from_secs(600);
+static DESIGN_CAP_CACHE: OnceLock<u32> = OnceLock::new();
+static FULL_CHARGE_CACHE: OnceLock<Mutex<Option<(u32, Instant)>>> = OnceLock::new();
 
 struct BatteryWmiMetrics {
     design_capacity_mwh: Option<u32>,
@@ -45,17 +51,42 @@ impl WindowsBatteryBackend {
 
     fn read_wmi_metrics() -> BatteryWmiMetrics {
         WmiConnection::with_cached_root_wmi(|wmi| {
-            let design = wmi
-                .query("SELECT DesignedCapacity FROM BatteryStaticData")
-                .ok()
-                .and_then(|rows| rows.into_iter().next())
-                .and_then(|o| get_u32(&o, "DesignedCapacity"));
+            let design = if let Some(&cached) = DESIGN_CAP_CACHE.get() {
+                Some(cached)
+            } else {
+                let fetched = wmi
+                    .query("SELECT DesignedCapacity FROM BatteryStaticData")
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next())
+                    .and_then(|o| get_u32(&o, "DesignedCapacity"))
+                    .filter(|&v| v > 0);
+                if let Some(v) = fetched {
+                    let _ = DESIGN_CAP_CACHE.set(v);
+                }
+                fetched
+            };
 
-            let full = wmi
-                .query("SELECT FullChargedCapacity FROM BatteryFullChargedCapacity")
+            let full_cache = FULL_CHARGE_CACHE.get_or_init(|| Mutex::new(None));
+            let cached_full = full_cache
+                .lock()
                 .ok()
-                .and_then(|rows| rows.into_iter().next())
-                .and_then(|o| get_u32(&o, "FullChargedCapacity"));
+                .and_then(|g| g.filter(|(_, ts)| ts.elapsed() < FULL_CHARGE_CACHE_TTL).map(|(v, _)| v));
+            let full = if cached_full.is_some() {
+                cached_full
+            } else {
+                let fetched = wmi
+                    .query("SELECT FullChargedCapacity FROM BatteryFullChargedCapacity")
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next())
+                    .and_then(|o| get_u32(&o, "FullChargedCapacity"))
+                    .filter(|&v| v > 0);
+                if let Some(v) = fetched {
+                    if let Ok(mut g) = full_cache.lock() {
+                        *g = Some((v, Instant::now()));
+                    }
+                }
+                fetched
+            };
 
             let status_row = wmi
                 .query(

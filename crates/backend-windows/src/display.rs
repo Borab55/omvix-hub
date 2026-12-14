@@ -1,4 +1,5 @@
 use omvix_core::{DisplayBackend, DisplayModeInfo, OmvixError, Result};
+use std::sync::{Mutex, OnceLock};
 use windows::core::PCWSTR;
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
@@ -17,6 +18,9 @@ use windows::Win32::Graphics::Gdi::{
 /// Windows display refresh rate enumerator and switcher via Win32 GDI + DisplayConfig (CCD).
 #[derive(Debug, Default)]
 pub struct WindowsDisplayBackend;
+
+type SupportedHzCacheEntry = (Option<String>, u32, u32, u32, Vec<u32>);
+static SUPPORTED_HZ_CACHE: OnceLock<Mutex<Option<SupportedHzCacheEntry>>> = OnceLock::new();
 
 impl WindowsDisplayBackend {
     pub fn new() -> Self {
@@ -67,9 +71,17 @@ impl WindowsDisplayBackend {
     /// Resolves the target active display's GDI device name (`\\.\DISPLAYx`) and CCD hardware Hz.
     /// Prefers the built-in laptop panel (`INTERNAL` / `DISPLAYPORT_EMBEDDED`) so multi-GPU/hybrid
     /// topologies (e.g. Intel iGPU @ 144 Hz + dGPU virtual @ 60 Hz) never misreport the secondary path.
-    fn resolve_target_display() -> Option<(Vec<u16>, Option<u32>)> {
+    fn resolve_target_display_wide() -> Option<(Vec<u16>, String, Option<u32>)> {
+        let (gdi_name, hz) = Self::resolve_target_display_name()?;
+        let mut wide: Vec<u16> = gdi_name.encode_utf16().collect();
+        wide.push(0);
+        Some((wide, gdi_name, hz))
+    }
+
+    fn resolve_target_display_name() -> Option<(String, Option<u32>)> {
         let mut paths = Vec::<DISPLAYCONFIG_PATH_INFO>::new();
         let mut modes = Vec::<DISPLAYCONFIG_MODE_INFO>::new();
+        let mut succeeded = false;
 
         for _ in 0..3 {
             let mut num_paths = 0u32;
@@ -94,11 +106,15 @@ impl WindowsDisplayBackend {
             };
             if qerr == ERROR_SUCCESS {
                 paths.truncate(num_paths as usize);
+                succeeded = true;
                 break;
             }
             if qerr != ERROR_INSUFFICIENT_BUFFER {
                 return None;
             }
+        }
+        if !succeeded {
+            return None;
         }
 
         let mut best: Option<(i32, String, Option<u32>)> = None;
@@ -119,11 +135,7 @@ impl WindowsDisplayBackend {
             }
         }
 
-        best.map(|(_, gdi_name, hz)| {
-            let mut wide: Vec<u16> = gdi_name.encode_utf16().collect();
-            wide.push(0);
-            (wide, hz)
-        })
+        best.map(|(_, gdi_name, hz)| (gdi_name, hz))
     }
 
     pub(crate) fn reconcile_refresh_rate(
@@ -145,10 +157,10 @@ impl WindowsDisplayBackend {
 
 impl DisplayBackend for WindowsDisplayBackend {
     fn get_display_mode(&self) -> Result<DisplayModeInfo> {
-        let resolved = Self::resolve_target_display();
-        let (dev_ptr, ccd_hz) = match resolved.as_ref() {
-            Some((wide, hz)) => (PCWSTR(wide.as_ptr()), *hz),
-            None => (PCWSTR::null(), None),
+        let resolved = Self::resolve_target_display_wide();
+        let (dev_ptr, dev_name, ccd_hz) = match resolved.as_ref() {
+            Some((wide, name, hz)) => (PCWSTR(wide.as_ptr()), Some(name.clone()), *hz),
+            None => (PCWSTR::null(), None, None),
         };
 
         let current = Self::current_devmode(dev_ptr)?;
@@ -156,31 +168,46 @@ impl DisplayBackend for WindowsDisplayBackend {
         let height = current.dmPelsHeight;
         let bpp = current.dmBitsPerPel;
 
-        let mut supported_hz = Vec::new();
-        let mut index = 0u32;
-        loop {
-            let mut candidate = DEVMODEW {
-                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-                ..Default::default()
-            };
-            let ok = unsafe {
-                EnumDisplaySettingsW(dev_ptr, ENUM_DISPLAY_SETTINGS_MODE(index), &mut candidate)
-            };
-            if !ok.as_bool() {
-                break;
-            }
-            if candidate.dmPelsWidth == width
-                && candidate.dmPelsHeight == height
-                && candidate.dmBitsPerPel == bpp
-                && candidate.dmDisplayFrequency > 0
-            {
-                supported_hz.push(candidate.dmDisplayFrequency);
-            }
-            index += 1;
-        }
+        let cache = SUPPORTED_HZ_CACHE.get_or_init(|| Mutex::new(None));
+        let cached = cache.lock().ok().and_then(|g| {
+            g.as_ref().and_then(|(cname, cw, ch, cb, list)| {
+                (*cname == dev_name && *cw == width && *ch == height && *cb == bpp)
+                    .then(|| list.clone())
+            })
+        });
 
-        supported_hz.sort_unstable();
-        supported_hz.dedup();
+        let supported_hz = if let Some(list) = cached {
+            list
+        } else {
+            let mut list = Vec::new();
+            let mut index = 0u32;
+            loop {
+                let mut candidate = DEVMODEW {
+                    dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                    ..Default::default()
+                };
+                let ok = unsafe {
+                    EnumDisplaySettingsW(dev_ptr, ENUM_DISPLAY_SETTINGS_MODE(index), &mut candidate)
+                };
+                if !ok.as_bool() {
+                    break;
+                }
+                if candidate.dmPelsWidth == width
+                    && candidate.dmPelsHeight == height
+                    && candidate.dmBitsPerPel == bpp
+                    && candidate.dmDisplayFrequency > 0
+                {
+                    list.push(candidate.dmDisplayFrequency);
+                }
+                index += 1;
+            }
+            list.sort_unstable();
+            list.dedup();
+            if let Ok(mut g) = cache.lock() {
+                *g = Some((dev_name, width, height, bpp, list.clone()));
+            }
+            list
+        };
 
         let current_hz =
             Self::reconcile_refresh_rate(current.dmDisplayFrequency, ccd_hz, &supported_hz);
@@ -194,9 +221,9 @@ impl DisplayBackend for WindowsDisplayBackend {
     }
 
     fn set_refresh_rate(&self, hz: u32) -> Result<()> {
-        let resolved = Self::resolve_target_display();
+        let resolved = Self::resolve_target_display_wide();
         let dev_ptr = match resolved.as_ref() {
-            Some((wide, _)) => PCWSTR(wide.as_ptr()),
+            Some((wide, _, _)) => PCWSTR(wide.as_ptr()),
             None => PCWSTR::null(),
         };
 

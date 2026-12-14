@@ -51,7 +51,7 @@ enum AppSignal {
     QuitRequested,
 }
 
-fn perf_mode_label(i18n: &I18n, mode: PerformanceMode) -> String {
+fn perf_mode_label(i18n: &I18n, mode: PerformanceMode) -> &str {
     match mode {
         PerformanceMode::Quiet => i18n.t("thermal.mode_quiet"),
         PerformanceMode::Balanced => i18n.t("thermal.mode_balanced"),
@@ -59,7 +59,7 @@ fn perf_mode_label(i18n: &I18n, mode: PerformanceMode) -> String {
     }
 }
 
-fn fan_mode_label(i18n: &I18n, mode: omvix_core::FanMode) -> String {
+fn fan_mode_label(i18n: &I18n, mode: omvix_core::FanMode) -> &str {
     match mode {
         omvix_core::FanMode::Auto => i18n.t("fan.mode_auto"),
         omvix_core::FanMode::Max => i18n.t("fan.mode_max"),
@@ -140,25 +140,110 @@ impl Drop for SingleInstanceGuard {
 
 #[cfg(windows)]
 fn restore_existing_instance_window() {
-    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow,
+        SW_RESTORE, SW_SHOW,
     };
 
-    let title = HSTRING::from("Omvix Hub");
-    if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) } {
-        if !hwnd.is_invalid() {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
-            }
+    unsafe extern "system" fn enum_proc(
+        hwnd: HWND,
+        lparam: LPARAM,
+    ) -> windows::Win32::Foundation::BOOL {
+        let self_pid = std::process::id();
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0 || pid == self_pid {
+            return windows::Win32::Foundation::BOOL(1);
+        }
+
+        let mut title_buf = [0u16; 128];
+        let tlen = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
+        if tlen <= 0 {
+            return windows::Win32::Foundation::BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&title_buf[..tlen as usize]);
+        if !title.starts_with("Omvix Hub") {
+            return windows::Win32::Foundation::BOOL(1);
+        }
+
+        let Ok(proc_handle) =
+            (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return windows::Win32::Foundation::BOOL(1);
+        };
+        let mut path_buf = [0u16; 512];
+        let mut path_len = path_buf.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                proc_handle,
+                PROCESS_NAME_FORMAT(0),
+                windows::core::PWSTR(path_buf.as_mut_ptr()),
+                &mut path_len,
+            )
+        }
+        .is_ok();
+        unsafe {
+            let _ = CloseHandle(proc_handle);
+        }
+        if !ok || path_len == 0 {
+            return windows::Win32::Foundation::BOOL(1);
+        }
+        let exe_path = String::from_utf16_lossy(&path_buf[..path_len as usize]);
+        let is_omvix_exe = std::path::Path::new(&exe_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("omvix-hub.exe"));
+        if !is_omvix_exe {
+            return windows::Win32::Foundation::BOOL(1);
+        }
+
+        let out_ptr = lparam.0 as *mut isize;
+        if !out_ptr.is_null() {
+            unsafe { *out_ptr = hwnd.0 as isize };
+        }
+        windows::Win32::Foundation::BOOL(0)
+    }
+
+    let mut found_raw: isize = 0;
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM((&mut found_raw as *mut isize) as isize),
+        );
+    }
+    if found_raw != 0 {
+        let hwnd = HWND(found_raw as *mut std::ffi::c_void);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
         }
     }
 }
 
 #[cfg(not(windows))]
 fn restore_existing_instance_window() {}
+
+#[cfg(windows)]
+fn win32_show_async(hwnd_raw: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_SHOW};
+
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let _ = ShowWindowAsync(HWND(hwnd_raw as *mut std::ffi::c_void), SW_SHOW);
+    }
+}
+
+#[cfg(not(windows))]
+fn win32_show_async(_hwnd_raw: isize) {}
 
 #[cfg(windows)]
 fn win32_set_visible(hwnd_raw: isize, visible: bool) {
@@ -497,9 +582,18 @@ fn win32_sync_drawer_pos(main_hwnd_raw: isize, drawer_hwnd_raw: isize) {
 #[cfg(windows)]
 fn win32_is_window(hwnd_raw: isize) -> bool {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
 
-    hwnd_raw != 0 && unsafe { IsWindow(HWND(hwnd_raw as *mut std::ffi::c_void)) }.as_bool()
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    if !unsafe { IsWindow(hwnd) }.as_bool() {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid == std::process::id()
 }
 
 #[cfg(windows)]
@@ -691,7 +785,11 @@ fn try_shell_elevate_self(forward_safe: bool) -> std::result::Result<(), ()> {
         return Err(());
     };
     let verb = HSTRING::from("runas");
-    let file = HSTRING::from(exe.to_string_lossy().as_ref());
+    let file = HSTRING::from(exe.as_os_str());
+    let dir_hstring = exe.parent().map(|p| HSTRING::from(p.as_os_str()));
+    let dir_pcwstr = dir_hstring
+        .as_ref()
+        .map_or(PCWSTR::null(), |h| PCWSTR(h.as_ptr()));
     let mut param_str = format!("--no-elevate --wait-pid {}", std::process::id());
     if forward_safe {
         param_str.push_str(" --safe");
@@ -703,7 +801,7 @@ fn try_shell_elevate_self(forward_safe: bool) -> std::result::Result<(), ()> {
             PCWSTR(verb.as_ptr()),
             PCWSTR(file.as_ptr()),
             PCWSTR(params.as_ptr()),
-            PCWSTR::null(),
+            dir_pcwstr,
             SW_SHOWNORMAL,
         )
     };
@@ -716,7 +814,10 @@ fn try_shell_elevate_self(forward_safe: bool) -> std::result::Result<(), ()> {
 }
 
 #[cfg(windows)]
-fn install_fan_safety_panic_hook(log_handle: Option<LogHandle>) {
+fn install_fan_safety_panic_hook(
+    log_handle: Option<LogHandle>,
+    hw_fan_override_active: Arc<AtomicBool>,
+) {
     use std::sync::Once;
     static HOOK_ONCE: Once = Once::new();
     static PANIC_RECOVERY_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -726,7 +827,9 @@ fn install_fan_safety_panic_hook(log_handle: Option<LogHandle>) {
         std::panic::set_hook(Box::new(move |panic_info| {
             previous_hook(panic_info);
 
-            if !PANIC_RECOVERY_RUNNING.swap(true, Ordering::SeqCst) {
+            if hw_fan_override_active.load(Ordering::Acquire)
+                && !PANIC_RECOVERY_RUNNING.swap(true, Ordering::SeqCst)
+            {
                 let (tx, rx) = mpsc::channel();
                 let _ = thread::spawn(move || {
                     let res = omvix_windows::thermal_fan::restore_fan_auto_fresh_wmi();
@@ -768,53 +871,61 @@ fn main() {
         return;
     }
 
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--uninstall-cleanup") {
+        let purge_user_data = args.iter().any(|a| a == "--purge-user-data");
+        match omvix_windows::uninstall::run_uninstall_cleanup(
+            omvix_windows::uninstall::UninstallCleanupOptions { purge_user_data },
+        ) {
+            Ok(report) => {
+                println!(
+                    "Omvix Hub uninstall cleanup complete (service_removed={}, autostart_removed={}, program_data_removed={}, user_data_removed={}, deferred_reboot={})",
+                    report.service_removed,
+                    report.autostart_removed,
+                    report.program_data_removed,
+                    report.user_data_removed,
+                    report.deferred_reboot
+                );
+                for warn in &report.warnings {
+                    eprintln!("Warning: {warn}");
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("Omvix Hub uninstall cleanup failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--register-autostart") {
+        let res = std::env::current_exe()
+            .map_err(omvix_core::OmvixError::from)
+            .and_then(|exe| omvix_windows::autostart::register_installed_autostart_task(&exe));
+        match res {
+            Ok(()) => {
+                println!("Registered Omvix Hub elevated autostart task");
+                return;
+            }
+            Err(err) => {
+                eprintln!("Failed registering Omvix Hub autostart task: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let smoke_test = args.iter().any(|a| a == "--smoke-test");
     let cli_safe = args.iter().any(|a| a == "--safe");
     let shift_held = !smoke_test && is_shift_held_at_startup();
     #[cfg(windows)]
     let no_elevate = args.iter().any(|a| a == "--no-elevate");
 
-    let cfg_path = AppConfig::default_config_path();
-    let cfg_existed = cfg_path.exists();
-    let outcome = AppConfig::load_or_quarantine_corrupt(&cfg_path);
-    let mut cfg = outcome.config;
-    let mut cfg_warnings = outcome.warnings;
-    if cfg.general.theme == "light"
-        && cfg.general.custom_theme == CustomThemeConfig::preset_dark_slate()
-    {
-        cfg.general.custom_theme = CustomThemeConfig::preset_clean_light();
-    } else if cfg.general.custom_theme.is_legacy_bluish_dark_slate() {
-        cfg.general.custom_theme = CustomThemeConfig::preset_dark_slate();
-    }
-    let log_handle = init_logging(&cfg.logging, smoke_test).ok();
-    #[cfg(windows)]
-    if !smoke_test {
-        install_fan_safety_panic_hook(log_handle.clone());
-    }
-    for warning in &cfg_warnings {
-        tracing::warn!("Config validation notice: {warning}");
-    }
-    let i18n = I18n::new(&cfg.general.language);
-    if outcome.load_failed {
-        let err_detail = outcome.load_error.as_deref().unwrap_or("parse error");
-        if let Some(ref backup_path) = outcome.corrupt_backup {
-            let backup_str = backup_path.display().to_string();
-            cfg_warnings = vec![i18n.t_fmt(
-                "config.corrupt_backup_notice",
-                &[("path", &backup_str), ("error", err_detail)],
-            )];
-            if !smoke_test {
-                let _ = cfg.save_to_path(&cfg_path);
-            }
-        } else if cfg_existed {
-            cfg_warnings =
-                vec![i18n.t_fmt("config.corrupt_rename_failed", &[("error", err_detail)])];
-        }
-    } else if !smoke_test && cfg_existed && !cfg_warnings.is_empty() {
-        let _ = cfg.save_to_path(&cfg_path);
-    }
-
     if smoke_test {
+        let cfg_path = AppConfig::default_config_path();
+        let outcome = AppConfig::load_or_quarantine_corrupt(&cfg_path);
+        let i18n = I18n::new(&outcome.config.general.language);
+        let log_handle = init_logging(&outcome.config.logging, true).ok();
         let (rgba, w, h) = build_tray_icon_rgba();
         assert_eq!(rgba.len(), (w * h * 4) as usize);
         tracing::info!(
@@ -843,34 +954,65 @@ fn main() {
         ) {
             Ok(g) => g,
             Err(()) => {
-                tracing::info!(
-                    "Another Omvix Hub instance is already running; focusing existing window"
-                );
                 restore_existing_instance_window();
-                if let Some(h) = &log_handle {
-                    h.flush();
-                }
                 return;
             }
         };
 
         if !no_elevate && !omvix_windows::system_info::is_process_elevated() {
             if try_shell_elevate_self(cli_safe || shift_held).is_ok() {
-                tracing::info!("Launched elevated Omvix Hub instance; exiting non-admin launcher");
                 guard.release();
-                if let Some(h) = &log_handle {
-                    h.flush();
-                }
                 return;
             }
-            tracing::info!(
-                "UAC elevation declined on startup; continuing in non-admin telemetry mode"
-            );
             Some(guard)
         } else {
             Some(guard)
         }
     };
+
+    let cfg_path = AppConfig::default_config_path();
+    let cfg_existed = cfg_path.exists();
+    let outcome = AppConfig::load_or_quarantine_corrupt(&cfg_path);
+    let mut cfg = outcome.config;
+    let mut cfg_warnings = outcome.warnings;
+    if cfg.general.theme == "light"
+        && cfg.general.custom_theme == CustomThemeConfig::preset_dark_slate()
+    {
+        cfg.general.custom_theme = CustomThemeConfig::preset_clean_light();
+    } else if cfg.general.custom_theme.is_legacy_bluish_dark_slate() {
+        cfg.general.custom_theme = CustomThemeConfig::preset_dark_slate();
+    }
+    let log_handle = init_logging(&cfg.logging, false).ok();
+    if omvix_core::is_portable_mode() {
+        tracing::info!(
+            config = %cfg_path.display(),
+            logs = %cfg.logging.resolved_dir().display(),
+            "Portable mode active (portable.flag detected)"
+        );
+    }
+    let hw_fan_override_active = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    install_fan_safety_panic_hook(log_handle.clone(), Arc::clone(&hw_fan_override_active));
+    for warning in &cfg_warnings {
+        tracing::warn!("Config validation notice: {warning}");
+    }
+    let i18n = I18n::new(&cfg.general.language);
+    if outcome.load_failed {
+        let err_detail = outcome.load_error.as_deref().unwrap_or("parse error");
+        if let Some(ref backup_path) = outcome.corrupt_backup {
+            let backup_str = backup_path.display().to_string();
+            cfg_warnings = vec![i18n.t_fmt(
+                "config.corrupt_backup_notice",
+                &[("path", &backup_str), ("error", err_detail)],
+            )];
+            let _ = cfg.save_to_path(&cfg_path);
+        } else if cfg_existed {
+            cfg_warnings =
+                vec![i18n.t_fmt("config.corrupt_rename_failed", &[("error", err_detail)])];
+        }
+    } else if cfg_existed && !cfg_warnings.is_empty() {
+        let _ = cfg.save_to_path(&cfg_path);
+    }
     #[cfg(windows)]
     omvix_windows::updater::cleanup_stale_update_artifacts();
 
@@ -981,6 +1123,7 @@ fn main() {
                 safe_mode_reason,
                 crash_guard,
                 crash_guard_path,
+                hw_fan_override_active,
                 #[cfg(windows)]
                 single_instance,
             )))
@@ -1063,6 +1206,14 @@ struct OmvixApp {
     crash_guard: Arc<Mutex<CrashGuardState>>,
     crash_guard_path: PathBuf,
     log_handle: Option<LogHandle>,
+    hw_fan_override_active: Arc<AtomicBool>,
+    cached_snapshot: Arc<SharedState>,
+    last_snapshot_rev: u64,
+    last_dock_sync_at: Option<Instant>,
+    last_dock_outer_rect: Option<egui::Rect>,
+    last_dock_ppp: f32,
+    last_drawer_sync_at: Option<Instant>,
+    last_drawer_outer_rect: Option<egui::Rect>,
 }
 
 impl OmvixApp {
@@ -1079,6 +1230,7 @@ impl OmvixApp {
         initial_safe_mode: Option<SafeModeReason>,
         crash_guard: Arc<Mutex<CrashGuardState>>,
         crash_guard_path: PathBuf,
+        hw_fan_override_active: Arc<AtomicBool>,
         #[cfg(windows)] single_instance: Option<SingleInstanceGuard>,
     ) -> Self {
         let initial_visible = !cfg.general.start_minimized
@@ -1099,6 +1251,7 @@ impl OmvixApp {
             initial_safe_mode,
             Arc::clone(&crash_guard),
             crash_guard_path.clone(),
+            Arc::clone(&hw_fan_override_active),
         );
         let state = worker.state();
         if !config_warnings.is_empty() {
@@ -1109,13 +1262,13 @@ impl OmvixApp {
         }
         let (signal_tx, signal_rx) = mpsc::channel::<AppSignal>();
 
-        // Event-driven tray dispatcher (0 Hz idle CPU); handles show/hide/quit directly on Win32 HWND.
+        // Event-driven tray dispatcher (0 Hz idle CPU); routes window ops to the UI thread safely.
         let tray_tx = signal_tx.clone();
         let wake_ctx = ctx.clone();
         let tray_vis = Arc::clone(&window_visible);
         let tray_hwnd = Arc::clone(&hwnd_atomic);
-        let drawer_hwnd_atomic = Arc::new(AtomicIsize::new(0));
-        let tray_drawer_hwnd = Arc::clone(&drawer_hwnd_atomic);
+        let _tray_drawer_hwnd = Arc::new(AtomicIsize::new(0));
+        let drawer_hwnd_atomic = Arc::clone(&_tray_drawer_hwnd);
         let tray_force_quit = Arc::clone(&force_quit);
         let tray_quit_started = Arc::clone(&clean_quit_started);
         let _worker_clone_for_tray = worker_command_proxy(&worker);
@@ -1126,23 +1279,17 @@ impl OmvixApp {
                 match action {
                     TrayAction::ShowAndFocus => {
                         tray_vis.store(true, Ordering::SeqCst);
-                        let main = tray_hwnd.load(Ordering::SeqCst);
-                        let drawer = tray_drawer_hwnd.load(Ordering::SeqCst);
-                        win32_show_and_focus_pair(main, drawer);
+                        win32_show_async(tray_hwnd.load(Ordering::SeqCst));
                         let _ = tray_tx.send(AppSignal::ShowAndFocus);
                         wake_ctx.request_repaint();
                     }
                     TrayAction::ToggleWindow => {
                         if tray_vis.load(Ordering::SeqCst) {
                             tray_vis.store(false, Ordering::SeqCst);
-                            let dh = tray_drawer_hwnd.load(Ordering::SeqCst);
-                            if dh != 0 {
-                                win32_set_visible(dh, false);
-                            }
                             let _ = tray_tx.send(AppSignal::RequestHide);
                         } else {
                             tray_vis.store(true, Ordering::SeqCst);
-                            win32_show_and_focus_pair(tray_hwnd.load(Ordering::SeqCst), 0);
+                            win32_show_async(tray_hwnd.load(Ordering::SeqCst));
                             let _ = tray_tx.send(AppSignal::SyncVisibility(true));
                         }
                         wake_ctx.request_repaint();
@@ -1192,8 +1339,8 @@ impl OmvixApp {
                         thread::spawn(move || {
                             thread::sleep(Duration::from_millis(250));
                             if !quit_started_chk.load(Ordering::SeqCst) {
-                                // Nudge hidden winit event loop to process WM_CLOSE cleanly
-                                win32_set_visible(hwnd_raw, true);
+                                // Nudge hidden winit event loop async to process WM_CLOSE cleanly
+                                win32_show_async(hwnd_raw);
                                 win32_post_close(hwnd_raw);
                                 wake_again.request_repaint();
                                 thread::sleep(Duration::from_millis(4500));
@@ -1283,6 +1430,14 @@ impl OmvixApp {
             crash_guard,
             crash_guard_path,
             log_handle,
+            hw_fan_override_active,
+            cached_snapshot: Arc::new(SharedState::default()),
+            last_snapshot_rev: 0,
+            last_dock_sync_at: None,
+            last_dock_outer_rect: None,
+            last_dock_ppp: 0.0,
+            last_drawer_sync_at: None,
+            last_drawer_outer_rect: None,
         };
         if let Some(tray) = &mut app.tray {
             tray.update_labels(&app.i18n, initial_visible);
@@ -1490,7 +1645,6 @@ impl OmvixApp {
             let c = ctx.clone();
             let vis = Arc::clone(&self.window_visible);
             let hwnd = Arc::clone(&self.hwnd_atomic);
-            let d_hwnd = Arc::clone(&self.drawer_hwnd_atomic);
             let action_code = Arc::clone(&self.omen_action_code);
             let worker_tx = self.worker.as_ref().map(|w| w.sender_clone());
             self.omen_listener = Some(spawn_hp_wmi_event_listener(
@@ -1501,14 +1655,10 @@ impl OmvixApp {
                     if action_code.load(Ordering::Relaxed) == 0 {
                         if vis.load(Ordering::SeqCst) {
                             vis.store(false, Ordering::SeqCst);
-                            let dh = d_hwnd.load(Ordering::SeqCst);
-                            if dh != 0 {
-                                win32_set_visible(dh, false);
-                            }
                             let _ = tx.send(AppSignal::RequestHide);
                         } else {
                             vis.store(true, Ordering::SeqCst);
-                            win32_show_and_focus_pair(hwnd.load(Ordering::SeqCst), 0);
+                            win32_show_async(hwnd.load(Ordering::SeqCst));
                             let _ = tx.send(AppSignal::SyncVisibility(true));
                         }
                     } else {
@@ -1531,7 +1681,6 @@ impl OmvixApp {
                 let c = ctx.clone();
                 let vis = Arc::clone(&self.window_visible);
                 let hwnd = Arc::clone(&self.hwnd_atomic);
-                let d_hwnd = Arc::clone(&self.drawer_hwnd_atomic);
                 let cap_active = Arc::clone(&self.hotkey_capture_active);
                 match spawn_global_hotkey_listener(&combo, move || {
                     if cap_active.load(Ordering::Relaxed) {
@@ -1539,14 +1688,10 @@ impl OmvixApp {
                     }
                     if vis.load(Ordering::SeqCst) {
                         vis.store(false, Ordering::SeqCst);
-                        let dh = d_hwnd.load(Ordering::SeqCst);
-                        if dh != 0 {
-                            win32_set_visible(dh, false);
-                        }
                         let _ = tx.send(AppSignal::RequestHide);
                     } else {
                         vis.store(true, Ordering::SeqCst);
-                        win32_show_and_focus_pair(hwnd.load(Ordering::SeqCst), 0);
+                        win32_show_async(hwnd.load(Ordering::SeqCst));
                         let _ = tx.send(AppSignal::SyncVisibility(true));
                     }
                     c.request_repaint();
@@ -1836,7 +1981,7 @@ impl OmvixApp {
                     let sub = if enabled {
                         format!("{stop_pct}%")
                     } else {
-                        self.i18n.t("battery.preset_full")
+                        self.i18n.t("battery.preset_full").to_string()
                     };
                     self.pending_osd = Some(PendingOsd::Battery(sub, Instant::now()));
                     self.send_cmd(WorkerCommand::ApplyBatteryConfig(next_bat));
@@ -1874,10 +2019,6 @@ impl OmvixApp {
 
     fn relaunch_updated_exe(&mut self, ctx: &egui::Context, exe_path: &std::path::Path) {
         self.flush_config_if_dirty();
-        if let Ok(mut cg) = self.crash_guard.lock() {
-            cg.mark_clean_exit(current_unix_secs());
-            let _ = cg.save_to_path(&self.crash_guard_path);
-        }
         self.stop_hotkeys();
         match std::process::Command::new(exe_path)
             .arg("--wait-pid")
@@ -1885,7 +2026,7 @@ impl OmvixApp {
             .spawn()
         {
             Ok(_) => {
-                // Keep single_instance mutex held until `begin_quit` finishes worker shutdown.
+                // Keep single_instance mutex held until `begin_quit` finishes worker shutdown & clean exit save.
                 self.begin_quit(ctx);
             }
             Err(err) => {
@@ -1963,7 +2104,11 @@ struct BackgroundTickSync {
 }
 
 impl BackgroundTickSync {
-    fn from_state(st: &mut SharedState, take_relaunch: bool) -> Self {
+    fn from_state(
+        st: &mut SharedState,
+        take_relaunch: bool,
+        last_seen_config_sync_rev: u64,
+    ) -> Self {
         Self {
             pending_update_relaunch: if take_relaunch {
                 st.pending_update_relaunch.take()
@@ -1971,7 +2116,11 @@ impl BackgroundTickSync {
                 None
             },
             synced_config_rev: st.synced_config_rev,
-            synced_config: st.synced_config.clone(),
+            synced_config: if st.synced_config_rev != last_seen_config_sync_rev {
+                st.synced_config.clone()
+            } else {
+                None
+            },
             auto_applied_revision: st.auto_applied_revision,
             active_app_profile_some: st.active_app_profile.is_some(),
             effective_performance_mode: st.effective_performance_mode,
@@ -1987,7 +2136,11 @@ impl BackgroundTickSync {
         }
     }
 
-    fn from_snapshot(st: &Arc<Mutex<SharedState>>, snap: &SharedState) -> Self {
+    fn from_snapshot(
+        st: &Arc<Mutex<SharedState>>,
+        snap: &SharedState,
+        last_seen_config_sync_rev: u64,
+    ) -> Self {
         let pending_update_relaunch = if snap.pending_update_relaunch.is_some() {
             st.lock()
                 .ok()
@@ -1998,7 +2151,11 @@ impl BackgroundTickSync {
         Self {
             pending_update_relaunch,
             synced_config_rev: snap.synced_config_rev,
-            synced_config: snap.synced_config.clone(),
+            synced_config: if snap.synced_config_rev != last_seen_config_sync_rev {
+                snap.synced_config.clone()
+            } else {
+                None
+            },
             auto_applied_revision: snap.auto_applied_revision,
             active_app_profile_some: snap.active_app_profile.is_some(),
             effective_performance_mode: snap.effective_performance_mode,
@@ -2049,8 +2206,8 @@ impl OmvixApp {
                             && self.cfg.thermal_fan.performance_mode == mode =>
                     {
                         show_mode_change_osd(
-                            &self.i18n.t("osd.perf_mode_title"),
-                            &perf_mode_label(&self.i18n, mode),
+                            self.i18n.t("osd.perf_mode_title"),
+                            perf_mode_label(&self.i18n, mode),
                             mode,
                         );
                     }
@@ -2059,8 +2216,8 @@ impl OmvixApp {
                             && self.cfg.thermal_fan.fan_mode == mode =>
                     {
                         show_mode_change_osd(
-                            &self.i18n.t("osd.fan_mode_title"),
-                            &fan_mode_label(&self.i18n, mode),
+                            self.i18n.t("osd.fan_mode_title"),
+                            fan_mode_label(&self.i18n, mode),
                             self.cfg.thermal_fan.performance_mode,
                         );
                     }
@@ -2068,7 +2225,7 @@ impl OmvixApp {
                         if ts.elapsed() <= Duration::from_secs(3) && !tick.has_error_toast =>
                     {
                         show_mode_change_osd(
-                            &self.i18n.t("osd.battery_profile_title"),
+                            self.i18n.t("osd.battery_profile_title"),
                             &sub,
                             self.cfg.thermal_fan.performance_mode,
                         );
@@ -2176,20 +2333,28 @@ impl OmvixApp {
             self.worker_dead = true;
             if !self.worker_dead_recovery_attempted {
                 self.worker_dead_recovery_attempted = true;
-                tracing::error!(
-                    "Background worker thread exited unexpectedly; attempting BIOS Auto fan restore"
-                );
-                #[cfg(windows)]
-                thread::spawn(
-                    || match omvix_windows::thermal_fan::restore_fan_auto_fresh_wmi() {
-                        Ok(()) => {
-                            tracing::warn!("Dead-worker recovery restored BIOS Auto fan control");
-                        }
-                        Err(err) => {
-                            tracing::error!("Dead-worker Auto fan recovery failed: {err}");
-                        }
-                    },
-                );
+                if self.hw_fan_override_active.load(Ordering::Acquire) {
+                    tracing::error!(
+                        "Background worker thread exited unexpectedly; attempting BIOS Auto fan restore"
+                    );
+                    #[cfg(windows)]
+                    thread::spawn(
+                        || match omvix_windows::thermal_fan::restore_fan_auto_fresh_wmi() {
+                            Ok(()) => {
+                                tracing::warn!(
+                                    "Dead-worker recovery restored BIOS Auto fan control"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::error!("Dead-worker Auto fan recovery failed: {err}");
+                            }
+                        },
+                    );
+                } else {
+                    tracing::error!(
+                        "Background worker thread exited unexpectedly (no active fan override; skipping BIOS Auto write)"
+                    );
+                }
             }
         }
 
@@ -2225,10 +2390,21 @@ impl eframe::App for OmvixApp {
             win32_set_window_movable(main_hwnd, !dock_locked);
         }
 
+        let outer_rect = ctx.input(|i| i.viewport().outer_rect);
+        let ppp = ctx.pixels_per_point();
+        let dock_geom_changed =
+            self.last_dock_outer_rect != outer_rect || (self.last_dock_ppp - ppp).abs() > 0.001;
+        let dock_timer_due = self
+            .last_dock_sync_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+
         if self.pending_dock_frames > 0 && self.pending_hide_frames == 0 {
             self.pending_dock_frames -= 1;
             if self.cfg.general.dock_bottom_right {
                 win32_dock_bottom_right(main_hwnd);
+                self.last_dock_sync_at = Some(Instant::now());
+                self.last_dock_outer_rect = outer_rect;
+                self.last_dock_ppp = ppp;
             }
             if self.pending_dock_frames > 0 {
                 ctx.request_repaint();
@@ -2236,8 +2412,12 @@ impl eframe::App for OmvixApp {
         } else if self.cfg.general.dock_bottom_right
             && self.window_visible.load(Ordering::Relaxed)
             && self.pending_hide_frames == 0
+            && (dock_geom_changed || dock_timer_due)
         {
             win32_dock_bottom_right(main_hwnd);
+            self.last_dock_sync_at = Some(Instant::now());
+            self.last_dock_outer_rect = outer_rect;
+            self.last_dock_ppp = ppp;
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -2280,7 +2460,9 @@ impl eframe::App for OmvixApp {
             let tick = self
                 .state
                 .lock()
-                .map(|mut s| BackgroundTickSync::from_state(&mut s, true))
+                .map(|mut s| {
+                    BackgroundTickSync::from_state(&mut s, true, self.last_seen_config_sync_rev)
+                })
                 .unwrap_or_else(|_| BackgroundTickSync {
                     pending_update_relaunch: None,
                     synced_config_rev: 0,
@@ -2308,8 +2490,20 @@ impl eframe::App for OmvixApp {
             return;
         }
 
-        let snapshot_state = self.state.lock().map(|s| s.clone()).unwrap_or_default();
-        let tick = BackgroundTickSync::from_snapshot(&self.state, &snapshot_state);
+        let snapshot_state: Arc<SharedState> = {
+            if let Ok(st) = self.state.lock() {
+                if st.state_rev != self.last_snapshot_rev {
+                    self.cached_snapshot = Arc::new(st.clone());
+                    self.last_snapshot_rev = st.state_rev;
+                }
+            }
+            Arc::clone(&self.cached_snapshot)
+        };
+        let tick = BackgroundTickSync::from_snapshot(
+            &self.state,
+            &snapshot_state,
+            self.last_seen_config_sync_rev,
+        );
 
         let main_theme_key = (
             self.cfg.general.custom_theme.clone(),
@@ -2378,12 +2572,12 @@ impl eframe::App for OmvixApp {
                         self.cfg.general.first_run_completed = true;
                         self.show_wizard = false;
                         should_save = true;
-                        pending_cmds.push(WorkerCommand::UpdateConfig(self.cfg.clone()));
+                        pending_cmds.push(WorkerCommand::UpdateConfig(Box::new(self.cfg.clone())));
                     } else if res.finished {
                         self.cfg.general.first_run_completed = true;
                         self.show_wizard = false;
                         should_save = true;
-                        pending_cmds.push(WorkerCommand::UpdateConfig(self.cfg.clone()));
+                        pending_cmds.push(WorkerCommand::UpdateConfig(Box::new(self.cfg.clone())));
                         if snapshot_state.safe_mode.is_none() {
                             pending_cmds.push(WorkerCommand::ApplyBatteryNow);
                         }
@@ -2545,7 +2739,7 @@ impl eframe::App for OmvixApp {
                                         ] {
                                             if theme::pill_button(
                                                 ui,
-                                                &self.i18n.t(key),
+                                                self.i18n.t(key),
                                                 self.monitor_tab == sub,
                                                 &current_theme,
                                             )
@@ -2563,7 +2757,7 @@ impl eframe::App for OmvixApp {
                                         ] {
                                             if theme::pill_button(
                                                 ui,
-                                                &self.i18n.t(key),
+                                                self.i18n.t(key),
                                                 self.fans_power_tab == sub,
                                                 &current_theme,
                                             )
@@ -2598,7 +2792,7 @@ impl eframe::App for OmvixApp {
                                         ] {
                                             if theme::pill_button(
                                                 ui,
-                                                &self.i18n.t(key),
+                                                self.i18n.t(key),
                                                 self.extra_tab == sub,
                                                 &current_theme,
                                             )
@@ -2615,7 +2809,7 @@ impl eframe::App for OmvixApp {
                                     |ui| {
                                         if theme::pill_button(
                                             ui,
-                                            &self.i18n.t("drawer.collapse"),
+                                            self.i18n.t("drawer.collapse"),
                                             false,
                                             &current_theme,
                                         )
@@ -2828,12 +3022,22 @@ impl eframe::App for OmvixApp {
                         found
                     };
                     if dh != 0 {
-                        if self.drawer_dock_locked != Some(dock_locked) {
+                        let just_linked = self.drawer_dock_locked != Some(dock_locked);
+                        if just_linked {
                             self.drawer_dock_locked = Some(dock_locked);
                             win32_set_window_movable(dh, !dock_locked);
                         }
                         if dock_locked {
-                            win32_sync_drawer_pos(main_hwnd, dh);
+                            let drawer_due = just_linked
+                                || self.last_drawer_outer_rect != outer_rect
+                                || self
+                                    .last_drawer_sync_at
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+                            if drawer_due {
+                                win32_sync_drawer_pos(main_hwnd, dh);
+                                self.last_drawer_outer_rect = outer_rect;
+                                self.last_drawer_sync_at = Some(Instant::now());
+                            }
                         }
                         if main_gained_focus {
                             win32_raise_window_pair(main_hwnd, dh, false);
@@ -2906,7 +3110,7 @@ impl eframe::App for OmvixApp {
                 self.pending_dock_frames = 2;
             }
             pending_cmds.push(WorkerCommand::RestoreAllDefaults);
-            pending_cmds.push(WorkerCommand::UpdateConfig(self.cfg.clone()));
+            pending_cmds.push(WorkerCommand::UpdateConfig(Box::new(self.cfg.clone())));
             ctx.request_repaint();
         }
 

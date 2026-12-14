@@ -210,7 +210,7 @@ fn inspect_authenticode_signature(exe_path: &Path) -> Result<AuthenticodeInfo> {
     let script = r#"
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$sig = Get-AuthenticodeSignature -FilePath $env:OMVIX_SIG_PATH
+$sig = Get-AuthenticodeSignature -LiteralPath $env:OMVIX_SIG_PATH
 Write-Output ('STATUS=' + [string]$sig.Status)
 $cert = $sig.SignerCertificate
 if ($cert) {
@@ -406,7 +406,16 @@ try {
     $inStream = $target.Open()
     $outStream = [System.IO.File]::Create($env:OMVIX_EXE_OUT)
     try {
-        $inStream.CopyTo($outStream)
+        $limit = [int64]$env:OMVIX_MAX_ASSET
+        $buf = New-Object byte[] 65536
+        [int64]$total = 0
+        while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
+            $total += $read
+            if ($total -gt $limit) {
+                throw ('Extracted binary stream exceeded size limit: ' + $total)
+            }
+            $outStream.Write($buf, 0, $read)
+        }
     } finally {
         $outStream.Dispose()
         $inStream.Dispose()
@@ -441,6 +450,20 @@ try {
             }
         }
 
+        let staged_meta = match fs::metadata(&staged_exe) {
+            Ok(m) => m,
+            Err(e) => {
+                cleanup_on_err(&staging);
+                return Err(e.into());
+            }
+        };
+        if staged_meta.len() > MAX_UPDATE_BINARY_BYTES {
+            cleanup_on_err(&staging);
+            return Err(OmvixError::PermissionDenied(format!(
+                "Extracted omvix-hub.exe exceeds max update binary size ({} bytes)",
+                staged_meta.len()
+            )));
+        }
         let exe_bytes = match fs::read(&staged_exe) {
             Ok(b) => b,
             Err(e) => {
@@ -513,12 +536,19 @@ fn replace_binary_verified(
     if is_reparse_point(staged_path)
         || is_reparse_point(target_path)
         || is_reparse_point(target_parent)
+        || crate::security_fs::has_reparse_ancestor(target_parent)
     {
         return Err(OmvixError::PermissionDenied(
             "Refusing binary swap across reparse point paths".into(),
         ));
     }
 
+    let staged_len = fs::metadata(staged_path)?.len();
+    if staged_len > MAX_UPDATE_BINARY_BYTES {
+        return Err(OmvixError::PermissionDenied(format!(
+            "Staged binary size {staged_len} exceeds limit"
+        )));
+    }
     let staged_bytes = fs::read(staged_path)?;
     let staged_sha = sha256_hex(&staged_bytes);
     drop(staged_bytes);
@@ -529,9 +559,20 @@ fn replace_binary_verified(
     }
 
     let mut backup_path = target_parent.join(format!("omvix-hub.exe.old.{}", std::process::id()));
+    if is_reparse_point(&backup_path) {
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        backup_path = target_parent.join(format!(
+            "omvix-hub.exe.old.{}.{}",
+            std::process::id(),
+            now_ns
+        ));
+    }
     if backup_path.exists() {
         let _ = fs::remove_file(&backup_path);
-        if backup_path.exists() {
+        if backup_path.exists() || is_reparse_point(&backup_path) {
             let now_ns = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
@@ -618,6 +659,13 @@ pub fn apply_staged_update(staged: &StagedUpdate, allow_unsigned_sha256: bool) -
             "Staged update binary is missing or unsafe".into(),
         ));
     }
+    let pre_len = fs::metadata(&staged.binary_path)?.len();
+    if pre_len > MAX_UPDATE_BINARY_BYTES {
+        cleanup_staging_dir_if_confined(&staged.binary_path);
+        return Err(OmvixError::PermissionDenied(format!(
+            "Staged update binary exceeds max size ({pre_len} bytes)"
+        )));
+    }
 
     let bytes = fs::read(&staged.binary_path)?;
     let current_sha = sha256_hex(&bytes);
@@ -663,8 +711,13 @@ pub fn apply_staged_update(staged: &StagedUpdate, allow_unsigned_sha256: bool) -
     if is_process_elevated() {
         let installed = paths::installed_gui_exe();
         if installed.is_file() && !same_file(&target, &installed) {
-            if let Err(err) = crate::autostart::install_or_update_gui_copy(&target) {
-                tracing::warn!("Failed syncing Program Files copy after update: {err}");
+            // Copy directly from the admin-confined staged binary rather than user-writable &target (TOCTOU fix).
+            if let Err(err) =
+                replace_binary_verified(&staged.binary_path, &installed, &staged.expected_sha256)
+            {
+                tracing::warn!(
+                    "Failed syncing Program Files copy directly from staged binary: {err}"
+                );
             }
         }
     }

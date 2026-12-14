@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: Borab55.OmvixHub
+PackageVersion: 0.9.0
+PackageLocale: en-US
+Publisher: Borab55
+PublisherUrl: https://github.com/Borab55
+PublisherSupportUrl: https://github.com/Borab55/omvix-hub/issues
+Author: Borab55
+PackageName: Omvix Hub
+PackageUrl: https://github.com/Borab55/omvix-hub
+License: MIT OR Apache-2.0
+ShortDescription: Lightweight open-source hardware control center for HP Victus and OMEN laptops.
+Description: |-
+  Omvix Hub is a lightweight, zero-telemetry Rust hardware control hub for HP Victus and OMEN laptops.
+  It provides performance mode switching, dual CPU/GPU custom fan curves with acoustic smoothing, battery charge limits with an optional background service, 4-zone RGB lighting control, display refresh rate switching, and an anti-cheat-safe ETW FPS & resource overlay.
+Moniker: omvix-hub
+Tags:
+  - hp
+  - omen
+  - victus
+  - fan-control
+  - thermal
+  - battery
+  - hardware-monitoring
+ReleaseNotesUrl: https://github.com/Borab55/omvix-hub/releases/tag/v0.9.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

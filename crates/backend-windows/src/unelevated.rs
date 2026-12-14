@@ -101,10 +101,7 @@ pub fn validate_launch_target(raw: &str) -> Result<PathBuf> {
                 .to_string(),
         ));
     }
-    if crate::security_fs::is_reparse_point(path)
-        || path
-            .parent()
-            .is_some_and(crate::security_fs::is_reparse_point)
+    if crate::security_fs::is_reparse_point(path) || crate::security_fs::has_reparse_ancestor(path)
     {
         return Err(OmvixError::PermissionDenied(
             "Refusing to launch custom command through a symlink or reparse point".to_string(),
@@ -138,6 +135,8 @@ fn launch_via_desktop_shell(target: &Path, args: &str, is_lnk: bool) -> Result<(
         target.parent().map(|p| p.to_string_lossy().to_string())
     };
 
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancelled_thread = std::sync::Arc::clone(&cancelled);
     let (tx, rx) = mpsc::channel::<std::result::Result<(), String>>();
     thread::spawn(move || {
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -203,6 +202,9 @@ fn launch_via_desktop_shell(target: &Path, args: &str, is_lnk: bool) -> Result<(
             let v_op = VARIANT::from("open");
             let v_show = VARIANT::from(SW_SHOWNORMAL.0);
 
+            if cancelled_thread.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("Cancelled Desktop Shell COM launch after timeout".to_string());
+            }
             unsafe { shell_dispatch.ShellExecute(&file_bstr, &v_args, &v_dir, &v_op, &v_show) }
                 .map_err(|e| format!("IShellDispatch2::ShellExecute: {e}"))?;
             Ok(())
@@ -214,9 +216,12 @@ fn launch_via_desktop_shell(target: &Path, args: &str, is_lnk: bool) -> Result<(
     match rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(msg)) => Err(OmvixError::PermissionDenied(msg)),
-        Err(_) => Err(OmvixError::PermissionDenied(
-            "Timed out waiting for Desktop Shell COM automation".to_string(),
-        )),
+        Err(_) => {
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+            Err(OmvixError::PermissionDenied(
+                "Timed out waiting for Desktop Shell COM automation".to_string(),
+            ))
+        }
     }
 }
 

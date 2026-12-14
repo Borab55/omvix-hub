@@ -12,6 +12,9 @@ on:
       - dev
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -37,15 +40,22 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Audit for bare Command::new, LoadLibraryW, and Nvml::init
+      - name: Audit for bare Command::new, LoadLibrary, and Nvml::init
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $rsFiles = Get-ChildItem -Recurse -Include *.rs -Path crates
-          $hits = Select-String -Path $rsFiles -Pattern 'Command::new\(\s*"[^"\\:]+\.exe"|\bLoadLibraryW\b|\bNvml::init\b'
-          if ($hits) {
-            $hits | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
-            throw 'Forbidden bare system binary invocation or unsafe LoadLibraryW/Nvml::init found.'
+          $pattern = '(?s)Command::new\(\s*"[^"\\:]+"|\bLoadLibrary(?:A|W|ExA)\b|\bNvml::init\b'
+          $hits = @()
+          foreach ($f in $rsFiles) {
+            $raw = Get-Content -Raw -LiteralPath $f.FullName
+            if ($raw -match $pattern) {
+              $hits += "$($f.FullName): $($Matches[0])"
+            }
+          }
+          if ($hits.Count -gt 0) {
+            $hits | ForEach-Object { Write-Host $_ }
+            throw 'Forbidden bare system binary invocation or unsafe LoadLibrary/Nvml::init found.'
           }
 
       - name: Run Clippy (-D warnings)
@@ -54,10 +64,21 @@ jobs:
       - name: Run workspace unit and integration tests
         run: cargo test --workspace --locked
 
+      - name: Validate WinGet manifest templates
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoToml = Get-Content -Raw -Path 'Cargo.toml'
+          $m = [regex]::Match($cargoToml, '(?ms)^\[workspace\.package\]\s.*?^version\s*=\s*"([^"]+)"')
+          if (-not $m.Success) {
+            throw 'Could not parse [workspace.package].version from Cargo.toml'
+          }
+          $ver = $m.Groups[1].Value
+          & .\scripts\update-winget-manifest.ps1 -Version $ver -ValidateOnly
+
   release-and-dll-audit:
     name: Release Build, MinGW DLL Audit & Clean Smoke Test
     runs-on: windows-latest
-    needs: check-and-test
     steps:
       - uses: actions/checkout@v4
 
@@ -131,6 +152,52 @@ jobs:
           }
           Write-Host "Smoke test exit=$($proc.ExitCode), CLI=$cliVer"
 
+      - name: Compile Inno Setup installer (syntax and staging verification)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            choco install innosetup --version=6.4.3 -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed installing Inno Setup via choco ($LASTEXITCODE)"
+            }
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw 'Inno Setup compiler (ISCC.exe) not found.'
+          }
+
+          $cargoToml = Get-Content -Raw 'Cargo.toml'
+          $m = [regex]::Match($cargoToml, '(?ms)^\[workspace\.package\]\s.*?^version\s*=\s*"([^"]+)"')
+          if (-not $m.Success) {
+            throw 'Could not parse [workspace.package].version from Cargo.toml'
+          }
+          $ver = $m.Groups[1].Value
+          $binDir = (Resolve-Path 'target\release').Path
+          $outDir = Join-Path $binDir 'ci-installer'
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          & $iscc "/DAppVersion=$ver" "/DBinDir=$binDir" "/DOutputDir=$outDir" '/DSetupCompression=zip/1' 'installer\omvix-hub.iss'
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+          $setupPath = Join-Path $outDir "OmvixHub-v$ver-Setup.exe"
+          if (-not (Test-Path $setupPath)) {
+            throw "Expected CI installer output missing: $setupPath"
+          }
+          Write-Host "Built CI installer verification binary: $setupPath"
+
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
@@ -164,12 +231,17 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
       - name: Check core and linux crates
-        run: cargo check -p omvix-core -p omvix-linux --all-targets
+        run: cargo check -p omvix-core -p omvix-linux --all-targets --locked
+
+      - name: Run Clippy (-D warnings)
+        run: cargo clippy -p omvix-core -p omvix-linux --all-targets --locked -- -D warnings
 
       - name: Run core and linux unit tests
-        run: cargo test -p omvix-core -p omvix-linux
+        run: cargo test -p omvix-core -p omvix-linux --locked

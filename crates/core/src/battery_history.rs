@@ -1,6 +1,5 @@
 use crate::error::{OmvixError, Result};
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const MAX_BATTERY_HISTORY_ENTRIES: usize = 104;
@@ -47,12 +46,20 @@ fn build_record(
     })
 }
 
+const MAX_BATTERY_HISTORY_FILE_BYTES: u64 = 256 * 1024;
+
 impl BatteryHealthHistory {
     pub fn load_from_path(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Ok(raw) = crate::read_file_to_string_bounded(path, MAX_BATTERY_HISTORY_FILE_BYTES)
+        else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut parsed: Self = serde_json::from_str(&raw).unwrap_or_default();
+        if parsed.records.len() > MAX_BATTERY_HISTORY_ENTRIES {
+            let excess = parsed.records.len() - MAX_BATTERY_HISTORY_ENTRIES;
+            parsed.records.drain(..excess);
+        }
+        parsed
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
@@ -89,8 +96,9 @@ impl BatteryHealthHistory {
         }
 
         self.records.push(rec);
-        while self.records.len() > MAX_BATTERY_HISTORY_ENTRIES {
-            self.records.remove(0);
+        if self.records.len() > MAX_BATTERY_HISTORY_ENTRIES {
+            let excess = self.records.len() - MAX_BATTERY_HISTORY_ENTRIES;
+            self.records.drain(..excess);
         }
         true
     }
@@ -113,8 +121,9 @@ impl BatteryHealthHistory {
             }
         }
         self.records.push(rec);
-        while self.records.len() > MAX_BATTERY_HISTORY_ENTRIES {
-            self.records.remove(0);
+        if self.records.len() > MAX_BATTERY_HISTORY_ENTRIES {
+            let excess = self.records.len() - MAX_BATTERY_HISTORY_ENTRIES;
+            self.records.drain(..excess);
         }
         true
     }
@@ -123,6 +132,7 @@ impl BatteryHealthHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn records_initially_deduplicates_weekly_and_detects_significant_shift() {

@@ -156,6 +156,7 @@ pub struct CpuEmiReader {
     handle: HANDLE,
     channel_count: usize,
     target_channel: usize,
+    meas_buf: Vec<EmiChannelMeasurementData>,
     last_sample: Option<EmiChannelMeasurementData>,
     last_watts: Option<f32>,
 }
@@ -271,6 +272,7 @@ impl CpuEmiReader {
             handle,
             channel_count,
             target_channel,
+            meas_buf: vec![EmiChannelMeasurementData::default(); channel_count],
             last_sample: None,
             last_watts: None,
         };
@@ -289,7 +291,10 @@ impl CpuEmiReader {
     }
 
     pub fn sample_cpu_power_w(&mut self) -> Option<f32> {
-        let mut buf = vec![EmiChannelMeasurementData::default(); self.channel_count];
+        if self.meas_buf.len() < self.channel_count {
+            self.meas_buf
+                .resize(self.channel_count, EmiChannelMeasurementData::default());
+        }
         let mut returned = 0u32;
         let ok = unsafe {
             DeviceIoControl(
@@ -297,8 +302,8 @@ impl CpuEmiReader {
                 IOCTL_EMI_GET_MEASUREMENT,
                 None,
                 0,
-                Some(buf.as_mut_ptr().cast()),
-                (buf.len() * size_of::<EmiChannelMeasurementData>()) as u32,
+                Some(self.meas_buf.as_mut_ptr().cast()),
+                (self.meas_buf.len() * size_of::<EmiChannelMeasurementData>()) as u32,
                 Some(&mut returned),
                 None,
             )
@@ -311,7 +316,7 @@ impl CpuEmiReader {
             return None;
         }
 
-        let current = *buf.get(self.target_channel)?;
+        let current = *self.meas_buf.get(self.target_channel)?;
         step_emi_sample(&mut self.last_sample, &mut self.last_watts, current)
     }
 }
