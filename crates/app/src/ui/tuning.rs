@@ -199,7 +199,7 @@ pub fn render(
                     t,
                 ) {
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                 }
             }
         }

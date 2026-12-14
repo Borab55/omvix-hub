@@ -28,6 +28,36 @@ fn position_label(i18n: &I18n, pos: OverlayPosition) -> &str {
     }
 }
 
+fn handle_overlay_slider_commit(
+    ui: &egui::Ui,
+    id_salt: &str,
+    resp: &egui::Response,
+    cfg: &AppConfig,
+    on_save: &mut dyn FnMut(),
+    on_cmd: &mut dyn FnMut(WorkerCommand),
+) {
+    if resp.changed() {
+        let ts_id = ui.make_persistent_id(id_salt).with("ov_slider_ts");
+        let now = std::time::Instant::now();
+        let due = ui.ctx().data_mut(|d| {
+            let allow = d.get_temp::<std::time::Instant>(ts_id).is_none_or(|prev| {
+                now.duration_since(prev) >= std::time::Duration::from_millis(60)
+            });
+            if allow {
+                d.insert_temp(ts_id, now);
+            }
+            allow
+        });
+        if due {
+            on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
+        }
+    }
+    if control_committed(ui, id_salt, resp) {
+        on_save();
+        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     ui: &mut Ui,
@@ -63,7 +93,7 @@ pub fn render(
             .changed()
             {
                 on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
             }
 
             let (badge_text, badge_color) = if !cfg.overlay.enabled {
@@ -295,7 +325,7 @@ pub fn render(
                     {
                         cfg.overlay.position = pos;
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     }
                 }
             });
@@ -307,11 +337,8 @@ pub fn render(
             let resp_x = ui.add(egui::Slider::new(&mut mx, 0..=400).suffix(" px"));
             if resp_x.changed() {
                 cfg.overlay.margin_x = mx;
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
             }
-            if control_committed(ui, "ov_margin_x", &resp_x) {
-                on_save();
-            }
+            handle_overlay_slider_commit(ui, "ov_margin_x", &resp_x, cfg, on_save, on_cmd);
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(i18n.t("overlay.margin_y"));
@@ -319,11 +346,8 @@ pub fn render(
             let resp_y = ui.add(egui::Slider::new(&mut my, 0..=400).suffix(" px"));
             if resp_y.changed() {
                 cfg.overlay.margin_y = my;
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
             }
-            if control_committed(ui, "ov_margin_y", &resp_y) {
-                on_save();
-            }
+            handle_overlay_slider_commit(ui, "ov_margin_y", &resp_y, cfg, on_save, on_cmd);
         });
     });
 
@@ -342,7 +366,7 @@ pub fn render(
                 {
                     cfg.overlay.layout = layout;
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                 }
             }
         });
@@ -354,11 +378,8 @@ pub fn render(
             let resp_op = ui.add(egui::Slider::new(&mut op, 25..=100).suffix("%"));
             if resp_op.changed() {
                 cfg.overlay.opacity_pct = op;
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
             }
-            if control_committed(ui, "ov_opacity", &resp_op) {
-                on_save();
-            }
+            handle_overlay_slider_commit(ui, "ov_opacity", &resp_op, cfg, on_save, on_cmd);
         });
 
         ui.horizontal_wrapped(|ui| {
@@ -367,11 +388,8 @@ pub fn render(
             let resp_sc = ui.add(egui::Slider::new(&mut sc, 80..=150).suffix("%"));
             if resp_sc.changed() {
                 cfg.overlay.scale_pct = sc;
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
             }
-            if control_committed(ui, "ov_scale", &resp_sc) {
-                on_save();
-            }
+            handle_overlay_slider_commit(ui, "ov_scale", &resp_sc, cfg, on_save, on_cmd);
         });
 
         ui.add_space(4.0);
@@ -389,7 +407,7 @@ pub fn render(
                 {
                     cfg.overlay.graph_window_secs = secs;
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                 }
             }
         });
@@ -472,7 +490,7 @@ pub fn render(
 
         if metrics_changed {
             on_save();
-            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+            on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
         }
     });
 }

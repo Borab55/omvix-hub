@@ -227,7 +227,7 @@ fn render_step_board(
         if pill_button(ui, i18n.t("board.approve_experimental"), false, t).clicked() {
             cfg.general.experimental_board_id = Some(st.board_id.clone());
             on_save();
-            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+            on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
         }
     }
 }
@@ -357,7 +357,7 @@ fn render_step_battery(
                 };
                 cfg.battery.active_profile_id = Some(id.to_string());
                 on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
             }
         }
     });
@@ -381,7 +381,7 @@ fn render_step_battery(
             cfg.battery.active_profile_id = None;
         }
         on_save();
-        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
     }
 
     ui.add_space(4.0);
@@ -395,7 +395,7 @@ fn render_step_battery(
     .changed()
     {
         on_save();
-        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
     }
 
     ui.add_space(6.0);
@@ -426,7 +426,7 @@ fn render_step_battery(
                     && pill_button(ui, i18n.t("battery.service_install"), false, t).clicked()
                 {
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     on_cmd(WorkerCommand::InstallBatteryService);
                 }
             }

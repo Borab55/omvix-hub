@@ -4,6 +4,7 @@ use omvix_core::app_profiles::AppProfileRule;
 use omvix_core::OmvixError;
 use omvix_core::{FanCurvePreset, KeyboardBacklightState, SystemIdentity};
 use std::collections::HashSet;
+use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 #[derive(Debug, Clone)]
@@ -147,7 +148,7 @@ impl MockRig {
 
     fn backends(&self) -> WorkerBackends {
         WorkerBackends {
-            diag: Box::new(self.clone()),
+            diag: Arc::new(self.clone()),
             telemetry: Box::new(self.clone()),
             thermal: Box::new(self.clone()),
             battery: Box::new(self.clone()),
@@ -495,6 +496,7 @@ fn make_test_engine(
         crash_guard_path,
         BatteryHealthHistory::default(),
         battery_history_path,
+        Arc::new(AtomicBool::new(false)),
     );
     (engine, state)
 }
@@ -615,7 +617,12 @@ fn integration_unknown_board_blocks_bios_writes_until_experimental_approved() {
     // Approve Experimental Mode for board "ZZZZ"
     let mut cfg = AppConfig::default();
     cfg.general.experimental_board_id = Some("ZZZZ".to_string());
-    engine.handle_command(WorkerCommand::UpdateConfig(cfg), &tx, &None, &visible);
+    engine.handle_command(
+        WorkerCommand::UpdateConfig(Box::new(cfg)),
+        &tx,
+        &None,
+        &visible,
+    );
     assert!(state.lock().unwrap().bios_writes_allowed);
 
     engine.handle_command(
@@ -808,7 +815,12 @@ fn integration_change_history_and_undo_reverts_hardware_and_syncs_config() {
     cfg_bat.battery.enabled = true;
     cfg_bat.battery.mode = BatteryChargeMode::Inhibit;
     cfg_bat.battery.stop_threshold_pct = 80;
-    engine.handle_command(WorkerCommand::UpdateConfig(cfg_bat), &tx, &None, &visible);
+    engine.handle_command(
+        WorkerCommand::UpdateConfig(Box::new(cfg_bat)),
+        &tx,
+        &None,
+        &visible,
+    );
     engine.handle_command(WorkerCommand::ApplyBatteryNow, &tx, &None, &visible);
 
     engine.handle_command(
@@ -821,7 +833,12 @@ fn integration_change_history_and_undo_reverts_hardware_and_syncs_config() {
     let mut cfg_light = engine.cfg.clone();
     cfg_light.lighting.enabled = true;
     cfg_light.lighting.brightness_pct = 40;
-    engine.handle_command(WorkerCommand::UpdateConfig(cfg_light), &tx, &None, &visible);
+    engine.handle_command(
+        WorkerCommand::UpdateConfig(Box::new(cfg_light)),
+        &tx,
+        &None,
+        &visible,
+    );
     engine.handle_command(WorkerCommand::ApplyLighting, &tx, &None, &visible);
 
     let perf_entry_id = {
@@ -1666,7 +1683,12 @@ fn integration_disabling_thermal_guard_releases_active_emergency_max() {
     cfg.thermal_fan.guard_enabled = false;
     let (tx, _rx) = mpsc::channel();
     let visible = Arc::new(AtomicBool::new(true));
-    engine.handle_command(WorkerCommand::UpdateConfig(cfg), &tx, &None, &visible);
+    engine.handle_command(
+        WorkerCommand::UpdateConfig(Box::new(cfg)),
+        &tx,
+        &None,
+        &visible,
+    );
 
     assert!(!state.lock().unwrap().thermal_guard_active);
     assert_eq!(rig.inner.lock().unwrap().fan_mode, FanMode::CustomCurve);

@@ -22,6 +22,7 @@ pub struct SettingsThemeDraft {
     pub scroll_to_updates_frames: u8,
     pub cached_log_tail: Vec<String>,
     pub cached_log_tail_at: Option<std::time::Instant>,
+    pub cached_log_bytes: Option<(u64, std::time::Instant)>,
 }
 
 pub struct SettingsActions {
@@ -306,7 +307,14 @@ pub fn render(
         ui.set_max_width(card_w);
         section_title(ui, i18n.t("logs.title"), &theme_snapshot);
         let log_dir = cfg.logging.resolved_dir();
-        let bytes = total_log_bytes(&log_dir);
+        let bytes = match draft.cached_log_bytes {
+            Some((b, ts)) if ts.elapsed() < std::time::Duration::from_secs(3) => b,
+            _ => {
+                let fresh = total_log_bytes(&log_dir);
+                draft.cached_log_bytes = Some((fresh, std::time::Instant::now()));
+                fresh
+            }
+        };
         ui.label(format!(
             "{}: {:.2} MB / {} MB",
             i18n.t("logs.current_usage"),
@@ -325,7 +333,7 @@ pub fn render(
                             .changed()
                         {
                             on_save();
-                            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                            on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                         }
                     }
                 });
@@ -336,7 +344,7 @@ pub fn render(
                 ui.add(Slider::new(&mut cfg.logging.max_total_mb, 5..=100).suffix(" MB"));
             if control_committed(ui, "settings_log_max_mb", &log_resp) {
                 on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
             }
         });
 
@@ -346,6 +354,9 @@ pub fn render(
             }
             if ui.button(i18n.t("logs.clear_logs")).clicked() {
                 let _ = clear_logs(&log_dir);
+                draft.cached_log_bytes = None;
+                draft.cached_log_tail_at = None;
+                draft.cached_log_tail.clear();
             }
             let bundle_lbl = if st.support_bundle_busy {
                 i18n.t("support_bundle.creating")
@@ -465,7 +476,7 @@ pub fn render(
                 .changed()
                 {
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                 }
                 if feature_toggle_button(
                     ui,
@@ -477,7 +488,7 @@ pub fn render(
                 .changed()
                 {
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                 }
             });
             ui.weak(RichText::new(i18n.t("updates.signature_policy_note")).size(11.0));

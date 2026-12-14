@@ -251,7 +251,7 @@ pub fn render(
                     .changed()
                 {
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                 }
             }
 
@@ -265,16 +265,21 @@ pub fn render(
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(i18n.t("hotkeys.custom_command"));
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut cfg.hotkeys.custom_command)
-                                .desired_width(210.0)
-                                .clip_text(true),
-                        )
-                        .changed()
-                    {
+                    let cmd_resp = ui.add(
+                        egui::TextEdit::singleline(&mut cfg.hotkeys.custom_command)
+                            .desired_width(210.0)
+                            .clip_text(true),
+                    );
+                    let dirty_id = ui.make_persistent_id("hotkeys_custom_cmd_dirty");
+                    let was_dirty: bool =
+                        ui.ctx().data_mut(|d| d.get_temp(dirty_id)).unwrap_or(false);
+                    if cmd_resp.changed() {
+                        ui.ctx().data_mut(|d| d.insert_temp(dirty_id, true));
+                    }
+                    if (was_dirty || cmd_resp.changed()) && cmd_resp.lost_focus() {
+                        ui.ctx().data_mut(|d| d.remove::<bool>(dirty_id));
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     }
                     let cmd_trimmed = cfg.hotkeys.custom_command.trim();
                     let cmd_valid =
@@ -298,19 +303,24 @@ pub fn render(
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.label(i18n.t("hotkeys.custom_args"));
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut cfg.hotkeys.custom_args)
-                                .desired_width(210.0)
-                                .clip_text(true),
-                        )
-                        .changed()
-                    {
+                    let args_resp = ui.add(
+                        egui::TextEdit::singleline(&mut cfg.hotkeys.custom_args)
+                            .desired_width(210.0)
+                            .clip_text(true),
+                    );
+                    let dirty_id = ui.make_persistent_id("hotkeys_custom_args_dirty");
+                    let was_dirty: bool =
+                        ui.ctx().data_mut(|d| d.get_temp(dirty_id)).unwrap_or(false);
+                    if args_resp.changed() {
                         cfg.hotkeys
                             .custom_args
                             .retain(|c| !matches!(c, '\0' | '\r' | '\n'));
+                        ui.ctx().data_mut(|d| d.insert_temp(dirty_id, true));
+                    }
+                    if (was_dirty || args_resp.changed()) && args_resp.lost_focus() {
+                        ui.ctx().data_mut(|d| d.remove::<bool>(dirty_id));
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     }
                 });
                 ui.weak(RichText::new(i18n.t("hotkeys.custom_command_hint")).size(11.0));

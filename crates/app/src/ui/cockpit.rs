@@ -247,7 +247,7 @@ pub fn render(
                 if pill_button(ui, i18n.t("board.approve_experimental"), false, t).clicked() {
                     cfg.general.experimental_board_id = Some(st.board_id.clone());
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                 }
                 if ui.small_button(i18n.t("board.view_probes")).clicked() {
                     actions.open_extra_subtab = Some(ExtraSubTab::Diagnostics);
@@ -371,7 +371,7 @@ pub fn render(
                         {
                             cfg.auto_profile.enabled = !cfg.auto_profile.enabled;
                             on_save();
-                            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                            on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                             if cfg.auto_profile.enabled {
                                 on_cmd(WorkerCommand::ApplyAutoProfileNow);
                             }
@@ -815,7 +815,7 @@ pub fn render(
                             cfg.battery.active_profile_id = None;
                         }
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     }
                 }
             });
@@ -924,7 +924,7 @@ pub fn render(
                                 cfg.lighting.active_profile_id = None;
                             }
                             on_save();
-                            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                            on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                         }
                     }
                 });

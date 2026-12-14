@@ -171,7 +171,7 @@ pub fn render(
                             cfg.lighting.active_profile_id = None;
                         }
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     }
                 }
             });
@@ -220,7 +220,7 @@ pub fn render(
                     cfg.lighting.custom_profiles.push(prof.clone());
                     draft.profile_name.clear();
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     let mut next_light = cfg.lighting.clone();
                     apply_lighting_profile_to(&mut next_light, &prof);
                     on_cmd(WorkerCommand::ApplyLightingConfig(next_light));

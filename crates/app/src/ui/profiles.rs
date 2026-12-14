@@ -238,7 +238,7 @@ pub fn render(
             .changed()
             {
                 on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
             }
             match st.telemetry.ac_connected {
                 Some(true) => {
@@ -258,7 +258,7 @@ pub fn render(
                     .clicked()
                 {
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     on_cmd(WorkerCommand::ApplyAutoProfileNow);
                 }
             });
@@ -304,7 +304,7 @@ pub fn render(
             }
             if changed {
                 on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
             }
         });
     });
@@ -324,7 +324,7 @@ pub fn render(
             .changed()
             {
                 on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
             }
             if let Some(ref active) = st.active_app_profile {
                 status_badge(
@@ -352,7 +352,7 @@ pub fn render(
                 {
                     cfg.app_profiles.poll_interval_secs = secs;
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                 }
             }
         });
@@ -546,7 +546,7 @@ pub fn render(
                                 draft.new_exe.clear();
                                 draft.error_msg = None;
                                 on_save();
-                                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                                on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                             }
                             None => {
                                 draft.error_msg =
@@ -648,7 +648,7 @@ pub fn render(
             }
             if rules_changed {
                 on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
             }
         }
     });

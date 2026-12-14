@@ -1,15 +1,67 @@
 use crate::theme::{accent_color, muted_text, rgb, status_ok, status_warn};
+use egui::epaint::{Mesh, Vertex};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, StrokeKind, Ui, Vec2,
 };
 use omvix_core::{BatteryHealthRecord, CustomThemeConfig, FanCurvePoint};
+use std::collections::VecDeque;
+use std::sync::Arc;
 
 pub struct ChartSeries<'a> {
     pub name: &'a str,
     pub color: Color32,
     pub unit: &'a str,
-    pub points: &'a [(f64, f32)],
+    pub points: &'a VecDeque<(f64, f32)>,
     pub fill_alpha: u8,
+}
+
+fn add_area_fill_mesh(painter: &egui::Painter, pts: &[Pos2], base_y: f32, fill: Color32) {
+    if pts.len() < 2 {
+        return;
+    }
+    let mut mesh = Mesh::default();
+    mesh.vertices.reserve(pts.len() * 2);
+    mesh.indices.reserve((pts.len() - 1) * 6);
+    let uv = egui::epaint::WHITE_UV;
+    for win in pts.windows(2) {
+        let p1 = win[0];
+        let p2 = win[1];
+        if p2.x - p1.x <= 0.05 || (p1.y >= base_y - 0.5 && p2.y >= base_y - 0.5) {
+            continue;
+        }
+        let base_idx = mesh.vertices.len() as u32;
+        mesh.vertices.push(Vertex {
+            pos: p1,
+            uv,
+            color: fill,
+        });
+        mesh.vertices.push(Vertex {
+            pos: p2,
+            uv,
+            color: fill,
+        });
+        mesh.vertices.push(Vertex {
+            pos: Pos2::new(p2.x, base_y),
+            uv,
+            color: fill,
+        });
+        mesh.vertices.push(Vertex {
+            pos: Pos2::new(p1.x, base_y),
+            uv,
+            color: fill,
+        });
+        mesh.indices.extend_from_slice(&[
+            base_idx,
+            base_idx + 1,
+            base_idx + 2,
+            base_idx,
+            base_idx + 2,
+            base_idx + 3,
+        ]);
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(Shape::mesh(Arc::new(mesh)));
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -61,7 +113,7 @@ pub fn telemetry_area_chart(
             }
             let latest = s
                 .points
-                .last()
+                .back()
                 .map(|(_, y)| {
                     if *y >= 100.0 || s.unit == "°C" || s.unit == "%" {
                         format!("{y:.0}{}", s.unit)
@@ -87,6 +139,9 @@ pub fn telemetry_area_chart(
 
     let (outer_rect, response) =
         ui.allocate_exact_size(Vec2::new(total_w, height), egui::Sense::hover());
+    if !ui.is_rect_visible(outer_rect) {
+        return;
+    }
     let painter = ui.painter_at(outer_rect);
 
     let bg = chart_bg_color(t);
@@ -218,18 +273,7 @@ pub fn telemetry_area_chart(
                     s.color.b(),
                     s.fill_alpha,
                 );
-                for win in screen_pts.windows(2) {
-                    let p1 = win[0];
-                    let p2 = win[1];
-                    if p2.x - p1.x <= 0.05 || (p1.y >= base_y - 0.5 && p2.y >= base_y - 0.5) {
-                        continue;
-                    }
-                    painter.add(Shape::convex_polygon(
-                        vec![p1, p2, Pos2::new(p2.x, base_y), Pos2::new(p1.x, base_y)],
-                        fill,
-                        Stroke::NONE,
-                    ));
-                }
+                add_area_fill_mesh(&painter, &screen_pts, base_y, fill);
             }
             painter.add(Shape::line(screen_pts, Stroke::new(2.0_f32, s.color)));
         } else if let Some(&p) = screen_pts.first() {
@@ -568,18 +612,7 @@ pub fn interactive_fan_curve(
 
         let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36);
         let base_y = plot_rect.bottom();
-        for win in poly.windows(2) {
-            let p1 = win[0];
-            let p2 = win[1];
-            if p2.x - p1.x <= 0.05 || (p1.y >= base_y - 0.5 && p2.y >= base_y - 0.5) {
-                continue;
-            }
-            painter.add(Shape::convex_polygon(
-                vec![p1, p2, Pos2::new(p2.x, base_y), Pos2::new(p1.x, base_y)],
-                fill,
-                Stroke::NONE,
-            ));
-        }
+        add_area_fill_mesh(&painter, &poly, base_y, fill);
         painter.add(Shape::line(poly, Stroke::new(2.5_f32, accent)));
     }
 
@@ -748,6 +781,9 @@ pub fn battery_health_chart(
     let height = 148.0;
     let (outer_rect, response) =
         ui.allocate_exact_size(Vec2::new(total_w, height), egui::Sense::hover());
+    if !ui.is_rect_visible(outer_rect) {
+        return;
+    }
     let painter = ui.painter_at(outer_rect);
 
     painter.rect_filled(outer_rect, CornerRadius::same(8), bg);

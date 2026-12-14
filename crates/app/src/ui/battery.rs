@@ -312,7 +312,7 @@ pub fn render(
                     cfg.battery.active_profile_id = None;
                 }
                 on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
             }
         }
 
@@ -375,7 +375,7 @@ pub fn render(
             cfg.battery.custom_profiles.push(prof.clone());
             draft.profile_name.clear();
             on_save();
-            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+            on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
             let mut next_bat = cfg.battery.clone();
             apply_battery_profile_to(&mut next_bat, &prof);
             on_cmd(WorkerCommand::ApplyBatteryConfig(next_bat));
@@ -468,7 +468,7 @@ pub fn render(
         .changed()
         {
             on_save();
-            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+            on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
         }
         ui.weak(RichText::new(i18n.t("battery.hold_when_shutdown_desc")).size(11.0));
 
@@ -623,7 +623,7 @@ pub fn render(
                     if pill_button(ui, i18n.t("battery.service_install"), true, t).clicked() {
                         draft.confirm_uninstall_service = false;
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                         on_cmd(WorkerCommand::InstallBatteryService);
                     }
                     if !is_installed_app
@@ -643,7 +643,7 @@ pub fn render(
                     if pill_button(ui, i18n.t("battery.service_update_sync"), false, t).clicked() {
                         draft.confirm_uninstall_service = false;
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                         on_cmd(WorkerCommand::InstallBatteryService);
                     }
                     if svc.state == BatteryServiceState::Stopped
@@ -696,7 +696,7 @@ pub fn render(
                             cfg.battery.active_profile_id = None;
                             cfg.battery.clear_travel_charge();
                             on_save();
-                            on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                            on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                             on_cmd(WorkerCommand::UninstallBatteryServiceZeroTrace);
                         }
                         if ui.button(i18n.t("common.cancel")).clicked() {

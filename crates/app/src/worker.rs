@@ -31,7 +31,6 @@ use omvix_core::{
     UpdateUiStatus, WindowsPowerOverlay,
 };
 use std::collections::VecDeque;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -159,6 +158,9 @@ pub struct SharedState {
     pub last_support_bundle_path: Option<PathBuf>,
     pub support_bundle_busy: bool,
     pub telemetry_csv_rows: Arc<Mutex<VecDeque<TelemetryCsvRow>>>,
+    pub has_csv_rows: bool,
+    pub telemetry_seq: u64,
+    pub state_rev: u64,
     pub last_csv_export_path: Option<PathBuf>,
     pub battery_health_history: Vec<BatteryHealthRecord>,
     pub update_status: UpdateUiStatus,
@@ -230,6 +232,9 @@ impl Default for SharedState {
             telemetry_csv_rows: Arc::new(Mutex::new(VecDeque::with_capacity(
                 MAX_TELEMETRY_CSV_ROWS,
             ))),
+            has_csv_rows: false,
+            telemetry_seq: 0,
+            state_rev: 1,
             last_csv_export_path: None,
             battery_health_history: Vec::new(),
             update_status: UpdateUiStatus::Idle,
@@ -240,15 +245,17 @@ impl Default for SharedState {
 }
 
 impl SharedState {
+    pub fn bump_state_rev(&mut self) {
+        self.state_rev = self.state_rev.wrapping_add(1);
+    }
+
     pub fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
         self.last_toast = Some((msg.into(), is_error, Instant::now()));
+        self.bump_state_rev();
     }
 
     pub fn has_telemetry_csv_rows(&self) -> bool {
-        self.telemetry_csv_rows
-            .lock()
-            .map(|rows| !rows.is_empty())
-            .unwrap_or(false)
+        self.has_csv_rows
     }
 
     pub fn clear_telemetry_history(&mut self) {
@@ -264,9 +271,11 @@ impl SharedState {
         if let Ok(mut rows) = self.telemetry_csv_rows.lock() {
             rows.clear();
         }
+        self.has_csv_rows = false;
         self.cpu_temp_stats = MetricStats::new();
         self.gpu_temp_stats = MetricStats::new();
         self.cpu_power_stats = MetricStats::new();
+        self.bump_state_rev();
     }
 }
 
@@ -281,7 +290,7 @@ pub enum WorkerCommand {
         gpu_manual_speed_pct: Option<u8>,
     },
     SetLinkCpuGpuFans(bool),
-    UpdateConfig(AppConfig),
+    UpdateConfig(Box<AppConfig>),
     SetTelemetryIntervalMs(u64),
     SetTelemetryPaused(bool),
     ResetTelemetryStats,
@@ -365,6 +374,7 @@ impl BackgroundWorker {
         initial_safe_mode: Option<SafeModeReason>,
         crash_guard: Arc<Mutex<CrashGuardState>>,
         crash_guard_path: PathBuf,
+        hw_fan_override_active: Arc<AtomicBool>,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<WorkerCommand>();
         let mut initial_state = SharedState {
@@ -401,6 +411,7 @@ impl BackgroundWorker {
                 initial_safe_mode,
                 crash_guard,
                 crash_guard_path,
+                hw_fan_override_active,
             );
         });
 
@@ -655,13 +666,16 @@ trait WorkerOsHooks: Send + Sync {
     fn running_process_names_lower(&self) -> std::collections::HashSet<String>;
     fn list_user_running_exes(&self) -> Vec<String>;
     fn is_battery_service_running(&self) -> bool;
+    fn battery_service_config_mtime(&self) -> Option<std::time::SystemTime> {
+        None
+    }
     fn read_battery_service_config(&self) -> Option<BatteryConfig>;
     fn sync_battery_service_config(&self, cfg: &BatteryConfig) -> Result<()>;
     fn read_fast_battery_pct(&self) -> Option<u8>;
 }
 
 struct WorkerBackends {
-    diag: Box<dyn DiagnosticsBackend>,
+    diag: Arc<dyn DiagnosticsBackend>,
     telemetry: Box<dyn WorkerTelemetryBackend>,
     thermal: Box<dyn WorkerThermalBackend>,
     battery: Box<dyn BatteryLimitBackend>,
@@ -770,7 +784,11 @@ impl WorkerOsHooks for WindowsOsHooks {
     }
 
     fn is_battery_service_running(&self) -> bool {
-        omvix_windows::battery_service::is_service_running()
+        omvix_windows::battery_service::is_service_running_fast()
+    }
+
+    fn battery_service_config_mtime(&self) -> Option<std::time::SystemTime> {
+        omvix_windows::battery_service::config_file_mtime()
     }
 
     fn read_battery_service_config(&self) -> Option<BatteryConfig> {
@@ -790,7 +808,7 @@ impl WorkerOsHooks for WindowsOsHooks {
 impl WorkerBackends {
     fn windows_default() -> Self {
         Self {
-            diag: Box::new(WindowsDiagnosticsBackend::new()),
+            diag: Arc::new(WindowsDiagnosticsBackend::new()),
             telemetry: Box::new(WindowsTelemetryBackend::new()),
             thermal: Box::new(WindowsThermalFanBackend::new()),
             battery: Box::new(WindowsBatteryBackend::new()),
@@ -846,6 +864,9 @@ struct WorkerEngine {
     overlay_hud: OverlayHudController,
     overlay_series: OverlaySeriesBuffers,
     last_overlay_repaint_key: Option<(FpsSource, Option<i32>)>,
+    last_overlay_telemetry_seq: u64,
+    last_bat_svc_cfg_mtime: Option<std::time::SystemTime>,
+    hw_fan_override_active: Arc<AtomicBool>,
 }
 
 #[cfg(windows)]
@@ -875,57 +896,79 @@ impl OverlaySeriesBuffers {
     fn push_sample(
         &mut self,
         now_secs: f64,
-        window_secs: f64,
+        ov: &omvix_core::OverlayConfig,
         snap: &TelemetrySnapshot,
         fps: &FpsSnapshot,
+        telemetry_advanced: bool,
     ) {
-        if let Some(v) = fps.fps {
-            self.fps.push(now_secs, v, window_secs);
-        } else {
-            self.fps.prune(now_secs, window_secs);
+        let window_secs = f64::from(ov.graph_window_secs);
+        if ov.graph_fps {
+            if let Some(v) = fps.fps {
+                self.fps.push(now_secs, v, window_secs);
+            } else {
+                self.fps.prune(now_secs, window_secs);
+            }
         }
-        if let Some(v) = fps.frametime_ms {
-            self.frametime.push(now_secs, v, window_secs);
-        } else {
-            self.frametime.prune(now_secs, window_secs);
+        if ov.graph_frametime {
+            if let Some(v) = fps.frametime_ms {
+                self.frametime.push(now_secs, v, window_secs);
+            } else {
+                self.frametime.prune(now_secs, window_secs);
+            }
         }
-        if let Some(v) = snap.cpu_temp_c {
-            self.cpu_temp.push(now_secs, v, window_secs);
-        } else {
-            self.cpu_temp.prune(now_secs, window_secs);
+        if !telemetry_advanced {
+            return;
         }
-        if let Some(v) = snap.cpu_usage_pct {
-            self.cpu_usage.push(now_secs, v, window_secs);
-        } else {
-            self.cpu_usage.prune(now_secs, window_secs);
+        if ov.graph_cpu_temp {
+            if let Some(v) = snap.cpu_temp_c {
+                self.cpu_temp.push(now_secs, v, window_secs);
+            } else {
+                self.cpu_temp.prune(now_secs, window_secs);
+            }
         }
-        if !snap.gpu_sleeping {
-            if let Some(v) = snap.gpu_temp_c {
-                self.gpu_temp.push(now_secs, v, window_secs);
+        if ov.graph_cpu_usage {
+            if let Some(v) = snap.cpu_usage_pct {
+                self.cpu_usage.push(now_secs, v, window_secs);
+            } else {
+                self.cpu_usage.prune(now_secs, window_secs);
+            }
+        }
+        if ov.graph_gpu_temp {
+            if !snap.gpu_sleeping {
+                if let Some(v) = snap.gpu_temp_c {
+                    self.gpu_temp.push(now_secs, v, window_secs);
+                } else {
+                    self.gpu_temp.prune(now_secs, window_secs);
+                }
             } else {
                 self.gpu_temp.prune(now_secs, window_secs);
             }
-            if let Some(v) = snap.gpu_usage_pct {
-                self.gpu_usage.push(now_secs, v, window_secs);
+        }
+        if ov.graph_gpu_usage {
+            if !snap.gpu_sleeping {
+                if let Some(v) = snap.gpu_usage_pct {
+                    self.gpu_usage.push(now_secs, v, window_secs);
+                } else {
+                    self.gpu_usage.prune(now_secs, window_secs);
+                }
             } else {
                 self.gpu_usage.prune(now_secs, window_secs);
             }
-        } else {
-            self.gpu_temp.prune(now_secs, window_secs);
-            self.gpu_usage.prune(now_secs, window_secs);
         }
-        if let (Some(used), Some(total)) = (snap.ram_used_gb, snap.ram_total_gb) {
-            if total > 0.0 {
-                self.ram.push(
-                    now_secs,
-                    (used / total * 100.0).clamp(0.0, 100.0),
-                    window_secs,
-                );
+        if ov.graph_ram {
+            if let (Some(used), Some(total)) = (snap.ram_used_gb, snap.ram_total_gb) {
+                if total > 0.0 {
+                    self.ram.push(
+                        now_secs,
+                        (used / total * 100.0).clamp(0.0, 100.0),
+                        window_secs,
+                    );
+                } else {
+                    self.ram.prune(now_secs, window_secs);
+                }
             } else {
                 self.ram.prune(now_secs, window_secs);
             }
-        } else {
-            self.ram.prune(now_secs, window_secs);
         }
     }
 }
@@ -961,6 +1004,7 @@ fn run_worker_loop(
     initial_safe_mode: Option<SafeModeReason>,
     crash_guard: Arc<Mutex<CrashGuardState>>,
     crash_guard_path: PathBuf,
+    hw_fan_override_active: Arc<AtomicBool>,
 ) {
     // Hold a single persistent COM/WMI session on this worker thread for its entire lifetime.
     let _wmi_scope = HpWmiBios::enable_thread_cache();
@@ -981,6 +1025,7 @@ fn run_worker_loop(
         crash_guard_path,
         battery_health_history,
         battery_history_path,
+        hw_fan_override_active,
     );
     engine.run_startup_discovery(&self_tx, &ctx, &window_visible, &started);
     engine.enable_live_overlay();
@@ -1005,26 +1050,67 @@ fn run_worker_loop(
         } else {
             interval_ms.max(1000)
         };
-        let sleep_ms = if hud_active {
-            80
-        } else if visible {
-            (effective_interval_ms / 4).clamp(20, 100)
+        let app_poll_interval =
+            Duration::from_secs(engine.cfg.app_profiles.poll_interval_secs.clamp(2, 15));
+        let should_eval_apps = engine.safe_mode.is_none()
+            && ((engine.cfg.app_profiles.enabled && !engine.cfg.app_profiles.rules.is_empty())
+                || engine.app_profile_engine.active_rule().is_some());
+        let ext_poll_interval = if visible {
+            Duration::from_millis(2500)
         } else {
-            (effective_interval_ms / 2).clamp(250, 500)
+            Duration::from_secs(5)
         };
+        let ka_secs = engine.cfg.thermal_fan.keep_alive_interval_secs.max(15);
 
-        match rx.recv_timeout(Duration::from_millis(sleep_ms)) {
+        let now = Instant::now();
+        let mut next_deadline = last_telemetry + Duration::from_millis(effective_interval_ms);
+        if hud_active {
+            next_deadline = next_deadline.min(last_overlay + Duration::from_millis(250));
+        }
+        if should_eval_apps {
+            let app_dl = if !engine.cfg.app_profiles.enabled
+                && engine.app_profile_engine.active_rule().is_some()
+            {
+                now
+            } else {
+                last_app_profile_poll + app_poll_interval
+            };
+            next_deadline = next_deadline.min(app_dl);
+        }
+        next_deadline = next_deadline
+            .min(last_battery + Duration::from_secs(5))
+            .min(last_ext_hw_poll + ext_poll_interval)
+            .min(last_keep_alive + Duration::from_secs(ka_secs));
+        let wait_dur = next_deadline
+            .saturating_duration_since(now)
+            .clamp(Duration::from_millis(15), Duration::from_millis(500));
+
+        match rx.recv_timeout(wait_dur) {
             Ok(first_cmd) => {
                 let mut cmds = vec![first_cmd];
                 while let Ok(more) = rx.try_recv() {
                     cmds.push(more);
                 }
+                let (prev_sync_rev, prev_relaunch) = engine
+                    .state
+                    .lock()
+                    .map(|s| (s.synced_config_rev, s.pending_update_relaunch.is_some()))
+                    .unwrap_or((0, false));
                 for cmd in coalesce_worker_commands(cmds) {
                     if engine.handle_command(cmd, &self_tx, &ctx, &window_visible) {
                         return;
                     }
                 }
-                request_repaint_if_visible(&ctx, &window_visible);
+                let (new_sync_rev, new_relaunch) = engine
+                    .state
+                    .lock()
+                    .map(|s| (s.synced_config_rev, s.pending_update_relaunch.is_some()))
+                    .unwrap_or((prev_sync_rev, prev_relaunch));
+                if new_sync_rev != prev_sync_rev || new_relaunch != prev_relaunch {
+                    request_repaint_always(&ctx);
+                } else {
+                    request_repaint_if_visible(&ctx, &window_visible);
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1248,8 +1334,11 @@ fn record_snapshot(st: &mut SharedState, snap: &TelemetrySnapshot, t: f64) {
             rows.pop_front();
         }
         rows.push_back(TelemetryCsvRow::from_snapshot(snap, t));
+        st.has_csv_rows = true;
     }
     st.telemetry = snap.clone();
+    st.telemetry_seq = st.telemetry_seq.wrapping_add(1);
+    st.bump_state_rev();
 }
 
 #[cfg(windows)]
@@ -1327,6 +1416,7 @@ impl WorkerEngine {
         crash_guard_path: PathBuf,
         battery_health_history: BatteryHealthHistory,
         battery_history_path: PathBuf,
+        hw_fan_override_active: Arc<AtomicBool>,
     ) -> Self {
         let _ = cfg.thermal_fan.custom_curve.normalize();
         let _ = cfg.thermal_fan.gpu_custom_curve.normalize();
@@ -1381,7 +1471,17 @@ impl WorkerEngine {
             overlay_hud: OverlayHudController::new(),
             overlay_series: OverlaySeriesBuffers::default(),
             last_overlay_repaint_key: None,
+            last_overlay_telemetry_seq: 0,
+            last_bat_svc_cfg_mtime: None,
+            hw_fan_override_active,
         }
+    }
+
+    fn sync_hw_fan_override(&self, active_mode: FanMode) {
+        let active = self.safe_mode.is_none()
+            && self.bios_writes_allowed
+            && (active_mode != FanMode::Auto || self.thermal_guard.is_active());
+        self.hw_fan_override_active.store(active, Ordering::Release);
     }
 
     fn run_startup_discovery(
@@ -1405,13 +1505,15 @@ impl WorkerEngine {
                 st.cpu_boost = boost;
                 st.active_win_power_mode = win_overlay;
                 st.pawnio_cpu_active = self.backends.telemetry.is_pawnio_active();
+                st.bump_state_rev();
             }
             request_repaint_if_visible(ctx, window_visible);
         }
 
         // Phase 2 discovery: board identity & R9 write gate, autostart integrity, battery, service, keyboard, GPU MUX
-        {
-            if let Ok(id) = system_info::collect_system_identity() {
+        let phase2_identity = {
+            let identity = system_info::collect_system_identity().ok();
+            if let Some(ref id) = identity {
                 self.board_id = id.board_id.trim().to_string();
             }
             let board_known = lookup_board(&self.board_id).is_some();
@@ -1475,14 +1577,16 @@ impl WorkerEngine {
                 st.battery_health_history = self.battery_health_history.records.clone();
                 st.keyboard_type = kbd_type;
                 st.gpu_mode = gpu_mode;
+                st.bump_state_rev();
             }
             self.sync_keyboard_backlight_from_hw(false);
             self.apply_startup_saved_settings();
             request_repaint_if_visible(ctx, window_visible);
-        }
+            identity
+        };
 
         // Phase 3 discovery: VBS/HVCI security & conflicting background services
-        {
+        let (phase3_security, phase3_conflicts) = {
             let sec = system_info::collect_security_status();
             let conflicts = system_info::scan_conflict_services();
             let hp_charge_running = conflicts.iter().any(|s| {
@@ -1491,37 +1595,46 @@ impl WorkerEngine {
             });
             let fan_conflicts = extract_fan_conflicts(&conflicts);
             if let Ok(mut st) = self.state.lock() {
-                st.security = sec;
-                st.conflict_services = conflicts;
+                st.security = sec.clone();
+                st.conflict_services = conflicts.clone();
                 st.fan_conflict_services = fan_conflicts;
                 st.hp_charge_service_running = hp_charge_running;
+                st.bump_state_rev();
             }
             request_repaint_if_visible(ctx, window_visible);
-        }
+            (sec, conflicts)
+        };
 
-        // Phase 4 discovery: full read-only diagnostics + WMI probe table
+        // Phase 4 discovery: reuse Phase 2/3 identity/security/conflicts and probe WMI table
         {
-            let diag = self.backends.diag.collect_diagnostics().ok();
-            if self.board_id.is_empty() {
-                if let Some(ref d) = diag {
-                    let probed_id = d.identity.board_id.trim().to_string();
-                    if !probed_id.is_empty() {
-                        self.board_id = probed_id;
-                        let board_known = lookup_board(&self.board_id).is_some();
-                        self.bios_writes_allowed = is_bios_write_allowed(
-                            &self.board_id,
-                            self.cfg.general.experimental_board_id.as_deref(),
-                        );
-                        if let Ok(mut st) = self.state.lock() {
-                            st.board_id = self.board_id.clone();
-                            st.board_known = board_known;
-                            st.bios_writes_allowed = self.bios_writes_allowed;
+            let diag = phase2_identity.map(|identity| {
+                let matched_board = lookup_board(&identity.board_id);
+                let (wmi_hpqbintm_available, wmi_hpqbevnt_available) =
+                    system_info::check_hp_wmi_classes();
+                let (avail, wmi_error, probes) =
+                    match HpWmiBios::with_cached(|bios| Ok(bios.probe_all_readonly())) {
+                        Ok(probes) => (true, None, probes),
+                        Err(err) => {
+                            tracing::warn!("HP WMI BIOS probe skipped: {err}");
+                            (wmi_hpqbintm_available, Some(err.to_string()), Vec::new())
                         }
-                    }
+                    };
+                DiagnosticReport {
+                    generated_at: chrono::Utc::now(),
+                    app_version: env!("CARGO_PKG_VERSION").to_string(),
+                    identity,
+                    matched_board,
+                    security: phase3_security,
+                    wmi_hpqbintm_available: avail,
+                    wmi_hpqbevnt_available,
+                    wmi_error,
+                    conflict_services: phase3_conflicts,
+                    probes,
                 }
-            }
+            });
             if let Ok(mut st) = self.state.lock() {
                 st.diagnostics = diag;
+                st.bump_state_rev();
             }
             request_repaint_if_visible(ctx, window_visible);
             if self.cfg.general.auto_check_updates && self.safe_mode.is_none() {
@@ -1724,6 +1837,9 @@ impl WorkerEngine {
                             &mut self.hw_applied_recorded,
                         );
                         let res = self.backends.thermal.set_fan_mode(FanMode::Max, None);
+                        if res.is_ok() {
+                            self.sync_hw_fan_override(FanMode::Max);
+                        }
                         if let Err(ref err) = res {
                             tracing::warn!("Emergency Max Fan write failed: {err}");
                         }
@@ -1739,6 +1855,8 @@ impl WorkerEngine {
                                     self.backends.thermal.set_fan_mode(FanMode::Auto, None)
                                 {
                                     tracing::error!("Guard Auto fan fallback failed: {err}");
+                                } else {
+                                    self.hw_fan_override_active.store(false, Ordering::Release);
                                 }
                                 if let Ok(mut st) = self.state.lock() {
                                     st.thermal_guard_active = true;
@@ -2134,22 +2252,30 @@ impl WorkerEngine {
         let own_svc_running = self.backends.os.is_battery_service_running();
         let mut travel_state_synced = false;
         if own_svc_running {
-            if let Some(svc_bat) = self.backends.os.read_battery_service_config() {
-                if (
-                    svc_bat.one_time_full_charge,
-                    svc_bat.travel_charge_until_utc,
-                ) != (
-                    self.cfg.battery.one_time_full_charge,
-                    self.cfg.battery.travel_charge_until_utc,
-                ) {
-                    self.cfg.battery.one_time_full_charge = svc_bat.one_time_full_charge;
-                    self.cfg.battery.travel_charge_until_utc = svc_bat.travel_charge_until_utc;
-                    self.last_committed_battery.one_time_full_charge = svc_bat.one_time_full_charge;
-                    self.last_committed_battery.travel_charge_until_utc =
-                        svc_bat.travel_charge_until_utc;
-                    travel_state_synced = true;
+            let cur_mtime = self.backends.os.battery_service_config_mtime();
+            let should_read = cur_mtime.is_none() || cur_mtime != self.last_bat_svc_cfg_mtime;
+            if should_read {
+                self.last_bat_svc_cfg_mtime = cur_mtime;
+                if let Some(svc_bat) = self.backends.os.read_battery_service_config() {
+                    if (
+                        svc_bat.one_time_full_charge,
+                        svc_bat.travel_charge_until_utc,
+                    ) != (
+                        self.cfg.battery.one_time_full_charge,
+                        self.cfg.battery.travel_charge_until_utc,
+                    ) {
+                        self.cfg.battery.one_time_full_charge = svc_bat.one_time_full_charge;
+                        self.cfg.battery.travel_charge_until_utc = svc_bat.travel_charge_until_utc;
+                        self.last_committed_battery.one_time_full_charge =
+                            svc_bat.one_time_full_charge;
+                        self.last_committed_battery.travel_charge_until_utc =
+                            svc_bat.travel_charge_until_utc;
+                        travel_state_synced = true;
+                    }
                 }
             }
+        } else {
+            self.last_bat_svc_cfg_mtime = None;
         }
         if self.safe_mode.is_none()
             && self.bios_writes_allowed
@@ -2226,6 +2352,7 @@ impl WorkerEngine {
                 st.synced_config_rev = st.synced_config_rev.wrapping_add(1);
                 st.synced_config = Some(self.cfg.clone());
             }
+            st.bump_state_rev();
         }
         true
     }
@@ -2469,7 +2596,7 @@ impl WorkerEngine {
                     || self.cfg.battery.travel_charge_until_utc
                         != new_cfg.battery.travel_charge_until_utc;
                 let was_allowed = self.bios_writes_allowed;
-                self.cfg = new_cfg;
+                self.cfg = *new_cfg;
                 self.sync_overlay_runtime();
                 self.bios_writes_allowed = is_bios_write_allowed(
                     &self.board_id,
@@ -3171,6 +3298,12 @@ impl WorkerEngine {
                 record_result(&self.state, res, ok_msg);
             }
             WorkerCommand::InstallPawnIo => {
+                if self.safe_mode.is_some() {
+                    if let Ok(mut st) = self.state.lock() {
+                        st.set_toast("Blocked InstallPawnIo: Safe Mode is active", true);
+                    }
+                    return false;
+                }
                 let already_running = self
                     .state
                     .lock()
@@ -3227,6 +3360,12 @@ impl WorkerEngine {
                 }
             }
             WorkerCommand::InstallBatteryService => {
+                if self.safe_mode.is_some() {
+                    if let Ok(mut st) = self.state.lock() {
+                        st.set_toast("Blocked InstallBatteryService: Safe Mode is active", true);
+                    }
+                    return false;
+                }
                 let bat_cfg = self.cfg.battery.clone();
                 spawn_battery_service_task(
                     &self.state,
@@ -3238,6 +3377,12 @@ impl WorkerEngine {
                 );
             }
             WorkerCommand::StartBatteryService => {
+                if self.safe_mode.is_some() {
+                    if let Ok(mut st) = self.state.lock() {
+                        st.set_toast("Blocked StartBatteryService: Safe Mode is active", true);
+                    }
+                    return false;
+                }
                 spawn_battery_service_task(
                     &self.state,
                     self_tx,
@@ -3258,6 +3403,12 @@ impl WorkerEngine {
                 );
             }
             WorkerCommand::RestartBatteryService => {
+                if self.safe_mode.is_some() {
+                    if let Ok(mut st) = self.state.lock() {
+                        st.set_toast("Blocked RestartBatteryService: Safe Mode is active", true);
+                    }
+                    return false;
+                }
                 spawn_battery_service_task(
                     &self.state,
                     self_tx,
@@ -3357,24 +3508,27 @@ impl WorkerEngine {
                 record_result(&self.state, res, "Updated Program Files copy".to_string());
             }
             WorkerCommand::LaunchCustomCommand { command, args } => {
-                let res = omvix_windows::unelevated::launch_unelevated(&command, &args);
-                match res {
-                    Ok(msg) => {
-                        if let Ok(mut st) = self.state.lock() {
-                            st.set_toast(msg, false);
+                let state_bg = Arc::clone(&self.state);
+                let ctx_bg = ctx.clone();
+                let vis_bg = Arc::clone(window_visible);
+                thread::spawn(move || {
+                    let res = omvix_windows::unelevated::launch_unelevated(&command, &args);
+                    if let Ok(mut st) = state_bg.lock() {
+                        match res {
+                            Ok(msg) => st.set_toast(msg, false),
+                            Err(err) => {
+                                tracing::warn!("Custom command failed: {err}");
+                                st.set_toast(err.to_string(), true);
+                            }
                         }
                     }
-                    Err(err) => {
-                        tracing::warn!("Custom command failed: {err}");
-                        if let Ok(mut st) = self.state.lock() {
-                            st.set_toast(err.to_string(), true);
-                        }
-                    }
-                }
+                    request_repaint_if_visible(&ctx_bg, &vis_bg);
+                });
             }
             WorkerCommand::RestoreAllDefaults => {
                 self.safe_mode = None;
                 self.hw_applied_recorded = false;
+                self.sync_hw_fan_override(FanMode::Auto);
                 if let Ok(mut cg) = self.crash_guard.lock() {
                     cg.clear_history();
                     let _ = cg.save_to_path(&self.crash_guard_path);
@@ -3491,6 +3645,12 @@ impl WorkerEngine {
                 }
             }
             WorkerCommand::RebootSystem => {
+                if self.safe_mode.is_some() {
+                    if let Ok(mut st) = self.state.lock() {
+                        st.set_toast("Blocked RebootSystem: Safe Mode is active", true);
+                    }
+                    return false;
+                }
                 use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let res =
@@ -3516,48 +3676,51 @@ impl WorkerEngine {
                 );
             }
             WorkerCommand::RefreshDiagnostics => {
-                let res = self.backends.diag.collect_diagnostics();
-                match res {
-                    Ok(report) => {
-                        let fan_conflicts = extract_fan_conflicts(&report.conflict_services);
-                        if let Ok(mut st) = self.state.lock() {
-                            st.security = report.security.clone();
-                            st.conflict_services = report.conflict_services.clone();
-                            st.fan_conflict_services = fan_conflicts;
-                            st.diagnostics = Some(report);
-                            st.set_toast("Diagnostics refreshed", false);
-                        }
-                    }
-                    Err(err) => {
-                        if let Ok(mut st) = self.state.lock() {
-                            st.set_toast(err.to_string(), true);
-                        }
-                    }
-                }
-            }
-            WorkerCommand::ExportDiagnostics(path) => {
-                match self.backends.diag.collect_diagnostics() {
-                    Ok(report) => match serde_json::to_string_pretty(&report) {
-                        Ok(json) => {
-                            let res = fs::write(&path, json).map_err(Into::into);
-                            record_result(
-                                &self.state,
-                                res,
-                                format!("Exported diagnostics to {}", path.display()),
-                            );
+                let diag_bg = Arc::clone(&self.backends.diag);
+                let state_bg = Arc::clone(&self.state);
+                let ctx_bg = ctx.clone();
+                let vis_bg = Arc::clone(window_visible);
+                thread::spawn(move || {
+                    let res = diag_bg.collect_diagnostics();
+                    match res {
+                        Ok(report) => {
+                            let fan_conflicts = extract_fan_conflicts(&report.conflict_services);
+                            if let Ok(mut st) = state_bg.lock() {
+                                st.security = report.security.clone();
+                                st.conflict_services = report.conflict_services.clone();
+                                st.fan_conflict_services = fan_conflicts;
+                                st.diagnostics = Some(report);
+                                st.set_toast("Diagnostics refreshed", false);
+                            }
                         }
                         Err(err) => {
-                            if let Ok(mut st) = self.state.lock() {
+                            if let Ok(mut st) = state_bg.lock() {
                                 st.set_toast(err.to_string(), true);
                             }
                         }
-                    },
-                    Err(err) => {
-                        if let Ok(mut st) = self.state.lock() {
-                            st.set_toast(err.to_string(), true);
-                        }
                     }
-                }
+                    request_repaint_if_visible(&ctx_bg, &vis_bg);
+                });
+            }
+            WorkerCommand::ExportDiagnostics(path) => {
+                let diag_bg = Arc::clone(&self.backends.diag);
+                let state_bg = Arc::clone(&self.state);
+                let ctx_bg = ctx.clone();
+                let vis_bg = Arc::clone(window_visible);
+                thread::spawn(move || {
+                    let res: Result<()> = diag_bg.collect_diagnostics().and_then(|report| {
+                        let json = serde_json::to_string_pretty(&report)
+                            .map_err(|e| omvix_core::OmvixError::Config(e.to_string()))?;
+                        let redacted = omvix_core::support_bundle::redact_user_paths(&json);
+                        omvix_core::write_bytes_atomically(&path, redacted.as_bytes())
+                    });
+                    record_result(
+                        &state_bg,
+                        res,
+                        format!("Exported diagnostics to {}", path.display()),
+                    );
+                    request_repaint_if_visible(&ctx_bg, &vis_bg);
+                });
             }
             WorkerCommand::ApplyAutoProfileNow => {
                 if self.safe_mode.is_some() {
@@ -3646,7 +3809,6 @@ impl WorkerEngine {
                 }
                 request_repaint_if_visible(ctx, window_visible);
 
-                let diag = self.backends.diag.collect_diagnostics().ok();
                 let extra_text_files = vec![
                     (
                         "logs/battery-service.log".to_string(),
@@ -3659,18 +3821,21 @@ impl WorkerEngine {
                         64 * 1024,
                     ),
                 ];
-                let inputs = SupportBundleInputs {
+                let mut inputs = SupportBundleInputs {
                     app_version: env!("CARGO_PKG_VERSION").to_string(),
                     config: self.cfg.clone(),
-                    diagnostics: diag.clone(),
+                    diagnostics: None,
                     log_dir: self.cfg.logging.resolved_dir(),
                     crash_guard_path: Some(self.crash_guard_path.to_path_buf()),
                     extra_text_files,
                 };
+                let diag_bg = Arc::clone(&self.backends.diag);
                 let state_clone = Arc::clone(&self.state);
                 let ctx_clone = ctx.clone();
                 let vis_clone = Arc::clone(window_visible);
                 thread::spawn(move || {
+                    let diag = diag_bg.collect_diagnostics().ok();
+                    inputs.diagnostics = diag.clone();
                     let res = build_support_bundle_zip(&out_path, &inputs);
                     if let Ok(mut st) = state_clone.lock() {
                         st.support_bundle_busy = false;
@@ -3699,16 +3864,13 @@ impl WorkerEngine {
                 });
             }
             WorkerCommand::ExportTelemetryCsv(out_path) => {
-                let rows: Vec<TelemetryCsvRow> = self
+                let csv_arc = self
                     .state
                     .lock()
                     .ok()
-                    .and_then(|st| {
-                        st.telemetry_csv_rows
-                            .lock()
-                            .ok()
-                            .map(|r| r.iter().cloned().collect())
-                    })
+                    .map(|st| Arc::clone(&st.telemetry_csv_rows));
+                let rows: Vec<TelemetryCsvRow> = csv_arc
+                    .and_then(|arc| arc.lock().ok().map(|r| r.iter().cloned().collect()))
                     .unwrap_or_default();
                 match write_telemetry_csv(&out_path, &rows) {
                     Ok(count) => {
@@ -3785,6 +3947,7 @@ impl WorkerEngine {
                         } else {
                             if !silent {
                                 st.update_status = UpdateUiStatus::Checking;
+                                st.bump_state_rev();
                             }
                             false
                         }
@@ -3843,6 +4006,7 @@ impl WorkerEngine {
                                     }
                                 }
                             }
+                            st.bump_state_rev();
                         }
                         request_repaint_if_visible(&ctx_bg, &vis_bg);
                     });
@@ -3897,35 +4061,40 @@ impl WorkerEngine {
                                 st.update_status = UpdateUiStatus::Applying {
                                     version: staged.version.clone(),
                                 };
+                                st.bump_state_rev();
                                 Some(staged)
                             }
                             _ => None,
                         });
                 if let Some(staged) = staged_opt {
                     request_repaint_if_visible(ctx, window_visible);
-                    match omvix_windows::updater::apply_staged_update(
-                        &staged,
-                        self.cfg.general.allow_unsigned_sha256_updates,
-                    ) {
-                        Ok(exe_path) => {
-                            if let Ok(mut st) = self.state.lock() {
-                                st.pending_update_relaunch = Some(exe_path);
-                                st.set_toast("Update applied — restarting Omvix Hub...", false);
+                    let state_bg = Arc::clone(&self.state);
+                    let ctx_bg = ctx.clone();
+                    let vis_bg = Arc::clone(window_visible);
+                    let allow_unsigned = self.cfg.general.allow_unsigned_sha256_updates;
+                    thread::spawn(move || {
+                        match omvix_windows::updater::apply_staged_update(&staged, allow_unsigned) {
+                            Ok(exe_path) => {
+                                if let Ok(mut st) = state_bg.lock() {
+                                    st.pending_update_relaunch = Some(exe_path);
+                                    st.set_toast("Update applied — restarting Omvix Hub...", false);
+                                }
+                                request_repaint_always(&ctx_bg);
+                            }
+                            Err(err) => {
+                                tracing::warn!("Applying staged update failed: {err}");
+                                if let Ok(mut st) = state_bg.lock() {
+                                    st.update_status = if staged.binary_path.is_file() {
+                                        UpdateUiStatus::ReadyToInstall(staged)
+                                    } else {
+                                        UpdateUiStatus::Error(err.to_string())
+                                    };
+                                    st.set_toast(err.to_string(), true);
+                                }
+                                request_repaint_if_visible(&ctx_bg, &vis_bg);
                             }
                         }
-                        Err(err) => {
-                            tracing::warn!("Applying staged update failed: {err}");
-                            if let Ok(mut st) = self.state.lock() {
-                                st.update_status = if staged.binary_path.is_file() {
-                                    UpdateUiStatus::ReadyToInstall(staged)
-                                } else {
-                                    UpdateUiStatus::Error(err.to_string())
-                                };
-                                st.set_toast(err.to_string(), true);
-                            }
-                        }
-                    }
-                    request_repaint_if_visible(ctx, window_visible);
+                    });
                 }
             }
             WorkerCommand::OpenReleasePage(url) => {
@@ -3935,6 +4104,9 @@ impl WorkerEngine {
                     }
                 }
             }
+        }
+        if let Ok(mut st) = self.state.lock() {
+            st.bump_state_rev();
         }
         false
     }
@@ -3964,6 +4136,7 @@ impl WorkerEngine {
             if let Err(err) = self.backends.thermal.set_fan_mode(FanMode::Auto, None) {
                 tracing::warn!(%reason, "Failed to restore BIOS Auto fan: {err}");
             } else {
+                self.hw_fan_override_active.store(false, Ordering::Release);
                 tracing::info!(%reason, "Restored BIOS Auto fan control");
             }
             fan_ms = t_fan.elapsed().as_millis();
@@ -4087,6 +4260,7 @@ impl WorkerEngine {
             if let Ok(mut st) = self.state.lock() {
                 st.synced_config_rev = st.synced_config_rev.wrapping_add(1);
                 st.synced_config = Some(self.cfg.clone());
+                st.bump_state_rev();
             }
             tracing::info!(
                 enabled = self.cfg.lighting.enabled,
@@ -4127,6 +4301,7 @@ impl WorkerEngine {
                     changed = true;
                 }
             }
+            st.bump_state_rev();
         }
         changed
     }
@@ -4219,12 +4394,14 @@ impl WorkerEngine {
                 self.last_written_allow_zero_rpm = Some(allow_zero_rpm);
             }
         }
+        self.sync_hw_fan_override(hw_mode);
     }
 
     fn publish_synced_config(&self) {
         if let Ok(mut st) = self.state.lock() {
             st.synced_config = Some(self.cfg.clone());
             st.synced_config_rev = st.synced_config_rev.wrapping_add(1);
+            st.bump_state_rev();
         }
     }
 
@@ -4287,13 +4464,55 @@ impl WorkerEngine {
             fan_rpms: snap.fan_rpms.clone(),
             perf_mode_label: format_overlay_perf_mode(eff_perf).to_string(),
             fan_mode_label: format_overlay_fan_mode(eff_fan).to_string(),
-            fps_series: self.overlay_series.fps.values(),
-            frametime_series: self.overlay_series.frametime.values(),
-            cpu_temp_series: self.overlay_series.cpu_temp.values(),
-            cpu_usage_series: self.overlay_series.cpu_usage.values(),
-            gpu_temp_series: self.overlay_series.gpu_temp.values(),
-            gpu_usage_series: self.overlay_series.gpu_usage.values(),
-            ram_series: self.overlay_series.ram.values(),
+            fps_series: if self.cfg.overlay.graph_fps {
+                let mut v = Vec::new();
+                self.overlay_series.fps.write_values_into(&mut v);
+                v
+            } else {
+                Vec::new()
+            },
+            frametime_series: if self.cfg.overlay.graph_frametime {
+                let mut v = Vec::new();
+                self.overlay_series.frametime.write_values_into(&mut v);
+                v
+            } else {
+                Vec::new()
+            },
+            cpu_temp_series: if self.cfg.overlay.graph_cpu_temp {
+                let mut v = Vec::new();
+                self.overlay_series.cpu_temp.write_values_into(&mut v);
+                v
+            } else {
+                Vec::new()
+            },
+            cpu_usage_series: if self.cfg.overlay.graph_cpu_usage {
+                let mut v = Vec::new();
+                self.overlay_series.cpu_usage.write_values_into(&mut v);
+                v
+            } else {
+                Vec::new()
+            },
+            gpu_temp_series: if self.cfg.overlay.graph_gpu_temp {
+                let mut v = Vec::new();
+                self.overlay_series.gpu_temp.write_values_into(&mut v);
+                v
+            } else {
+                Vec::new()
+            },
+            gpu_usage_series: if self.cfg.overlay.graph_gpu_usage {
+                let mut v = Vec::new();
+                self.overlay_series.gpu_usage.write_values_into(&mut v);
+                v
+            } else {
+                Vec::new()
+            },
+            ram_series: if self.cfg.overlay.graph_ram {
+                let mut v = Vec::new();
+                self.overlay_series.ram.write_values_into(&mut v);
+                v
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -4353,22 +4572,27 @@ impl WorkerEngine {
             .as_ref()
             .map(EtwFpsMonitor::snapshot)
             .unwrap_or_default();
-        let (snap, eff_perf, eff_fan) = match self.state.lock() {
+        let (snap, eff_perf, eff_fan, telemetry_seq) = match self.state.lock() {
             Ok(mut st) => {
                 st.fps = fps_snap.clone();
+                st.bump_state_rev();
                 (
                     st.telemetry.clone(),
                     st.effective_performance_mode,
                     st.effective_fan_mode,
+                    st.telemetry_seq,
                 )
             }
             Err(_) => return false,
         };
+        let telemetry_advanced = telemetry_seq != self.last_overlay_telemetry_seq;
+        self.last_overlay_telemetry_seq = telemetry_seq;
         self.overlay_series.push_sample(
             now_secs,
-            f64::from(self.cfg.overlay.graph_window_secs),
+            &self.cfg.overlay,
             &snap,
             &fps_snap,
+            telemetry_advanced,
         );
         let frame = self.build_overlay_frame_data(&snap, &fps_snap, eff_perf, eff_fan);
         self.overlay_hud.set_enabled_and_update(frame);
@@ -5423,6 +5647,7 @@ fn resolve_independent_dual_fan_targets(
     let cpu_raw_temp = cpu_curve_temp_c(snap, link_fans && cpu_mode == FanMode::CustomCurve);
     let gpu_raw_temp = gpu_curve_temp_c(snap);
 
+    let mut auto_curve_lazy: Option<FanCurve> = None;
     let cpu_pct = match cpu_mode {
         FanMode::Max => {
             cpu_smoother.seed_bumpless(cpu_raw_temp, 100, reset_ema);
@@ -5434,11 +5659,10 @@ fn resolve_independent_dual_fan_targets(
             Some(p)
         }
         FanMode::CustomCurve | FanMode::Auto => {
-            let auto_curve = FanCurve::preset_ogh_like();
             let active_curve = if cpu_mode == FanMode::CustomCurve {
                 cpu_curve
             } else {
-                &auto_curve
+                auto_curve_lazy.get_or_insert_with(FanCurve::preset_ogh_like)
             };
             let t_opt = if cpu_mode == FanMode::CustomCurve {
                 cpu_raw_temp
@@ -5493,11 +5717,10 @@ fn resolve_independent_dual_fan_targets(
                 Some(p)
             }
             FanMode::CustomCurve | FanMode::Auto => {
-                let auto_curve = FanCurve::preset_ogh_like();
                 let active_curve = if eff_gpu_mode == FanMode::CustomCurve {
                     gpu_curve
                 } else {
-                    &auto_curve
+                    auto_curve_lazy.get_or_insert_with(FanCurve::preset_ogh_like)
                 };
                 if let Some(gt) = gpu_raw_temp {
                     if !gpu_smoother.is_seeded() || force_reseed_from_rpm {
@@ -5691,14 +5914,16 @@ fn latest_wins_kind(cmd: &WorkerCommand) -> Option<u8> {
     match cmd {
         WorkerCommand::SetPerformanceMode(_) => Some(0),
         WorkerCommand::SetFanMode { .. } => Some(1),
-        WorkerCommand::ApplyLighting => Some(2),
-        WorkerCommand::ApplyBatteryNow => Some(3),
+        WorkerCommand::ApplyLighting | WorkerCommand::ApplyLightingConfig(_) => Some(2),
+        WorkerCommand::ApplyBatteryNow | WorkerCommand::ApplyBatteryConfig(_) => Some(3),
         WorkerCommand::SetTelemetryIntervalMs(_) => Some(4),
         WorkerCommand::SetRefreshRate(_) => Some(5),
         WorkerCommand::SetCpuBoost(_) => Some(6),
         WorkerCommand::PollExternalHardwareState => Some(7),
-        WorkerCommand::ApplyBatteryConfig(_) => Some(8),
-        WorkerCommand::ApplyLightingConfig(_) => Some(9),
+        WorkerCommand::RefreshRunningProcesses => Some(8),
+        WorkerCommand::SetPowerLimits { .. } => Some(9),
+        WorkerCommand::SetLinkCpuGpuFans(_) => Some(10),
+        WorkerCommand::RefreshBatteryService => Some(11),
         _ => None,
     }
 }
@@ -5737,7 +5962,7 @@ fn is_barrier_command(cmd: &WorkerCommand) -> bool {
     )
 }
 
-const LATEST_WINS_SLOTS: usize = 10;
+const LATEST_WINS_SLOTS: usize = 12;
 
 fn coalesce_segment(seg: Vec<WorkerCommand>, out: &mut Vec<WorkerCommand>) {
     if seg.is_empty() {
@@ -5838,9 +6063,9 @@ mod tests {
         cfg2.lighting.brightness_pct = 80;
 
         let cmds = vec![
-            WorkerCommand::UpdateConfig(cfg1.clone()),
+            WorkerCommand::UpdateConfig(Box::new(cfg1.clone())),
             WorkerCommand::ApplyLighting,
-            WorkerCommand::UpdateConfig(cfg2.clone()),
+            WorkerCommand::UpdateConfig(Box::new(cfg2.clone())),
             WorkerCommand::ApplyLighting,
             WorkerCommand::SetFanMode {
                 mode: FanMode::Manual,
@@ -5858,7 +6083,7 @@ mod tests {
                 pl1: Some(45),
                 pl2: Some(90),
             },
-            WorkerCommand::UpdateConfig(cfg1),
+            WorkerCommand::UpdateConfig(Box::new(cfg1)),
             WorkerCommand::RestoreAllDefaults,
             WorkerCommand::SetFanMode {
                 mode: FanMode::Auto,

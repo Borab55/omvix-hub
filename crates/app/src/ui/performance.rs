@@ -329,7 +329,7 @@ pub fn render(
             .changed()
             {
                 on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                 if cfg.thermal_fan.sync_windows_power_mode {
                     on_cmd(WorkerCommand::SetPerformanceMode(
                         cfg.thermal_fan.performance_mode,
@@ -585,7 +585,7 @@ pub fn render(
                 t,
             ) {
                 on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
             }
         }
 
@@ -601,7 +601,7 @@ pub fn render(
             .changed()
             {
                 on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
             }
             ui.weak(RichText::new(i18n.t("fan.restore_on_startup_desc")).size(11.0));
             ui.add_space(6.0);
@@ -616,7 +616,7 @@ pub fn render(
             .changed()
             {
                 on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
             }
             ui.add_enabled_ui(cfg.thermal_fan.keep_alive_enabled, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -627,7 +627,7 @@ pub fn render(
                     );
                     if control_committed(ui, "perf_keep_alive_interval", &ka_resp) {
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     }
                 });
             });
@@ -648,7 +648,7 @@ pub fn render(
             .changed()
             {
                 on_save();
-                on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
             }
             if !cfg.thermal_fan.guard_enabled {
                 ui.colored_label(
@@ -670,7 +670,7 @@ pub fn render(
                     );
                     if control_committed(ui, "perf_guard_cpu_temp", &temp_resp) {
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -684,7 +684,7 @@ pub fn render(
                     );
                     if control_committed(ui, "perf_guard_gpu_temp", &gpu_resp) {
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -698,7 +698,7 @@ pub fn render(
                     );
                     if control_committed(ui, "perf_guard_chassis_temp", &chassis_resp) {
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -712,7 +712,7 @@ pub fn render(
                     );
                     if control_committed(ui, "perf_guard_sustain", &dur_resp) {
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -726,7 +726,7 @@ pub fn render(
                     );
                     if control_committed(ui, "perf_guard_release_hyst", &hyst_resp) {
                         on_save();
-                        on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                        on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                     }
                 });
 
@@ -763,7 +763,7 @@ pub fn render(
                 .changed()
                 {
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                 }
                 ui.weak(RichText::new(i18n.t("fan.guard_monitor_low_rpm_desc")).size(11.0));
                 ui.add_space(4.0);
@@ -778,7 +778,7 @@ pub fn render(
                 .changed()
                 {
                     on_save();
-                    on_cmd(WorkerCommand::UpdateConfig(cfg.clone()));
+                    on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                 }
                 ui.weak(RichText::new(i18n.t("fan.guard_allow_auto_override_desc")).size(11.0));
                 ui.add_space(4.0);
