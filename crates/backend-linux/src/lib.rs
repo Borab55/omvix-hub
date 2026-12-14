@@ -12,7 +12,7 @@ use omvix_core::boards::lookup_board;
 use omvix_core::{
     DiagnosticReport, DiagnosticsBackend, OmvixError, Result, SecurityStatus, SystemIdentity,
 };
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -73,7 +73,7 @@ impl LinuxDiagnosticsBackend {
             return Self::parse_uid_is_root(&content);
         }
         // Avoid raw libc calls; /proc/self/status fallback returns false if unavailable.
-        fs::metadata("/proc/self/status").is_ok() && false
+        false
     }
 }
 
@@ -129,6 +129,7 @@ impl DiagnosticsBackend for LinuxDiagnosticsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::io::Write;
 
     #[test]

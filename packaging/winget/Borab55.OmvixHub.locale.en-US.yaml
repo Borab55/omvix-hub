@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: Borab55.OmvixHub
-PackageVersion: 0.8.1
+PackageVersion: 0.9.0
 PackageLocale: en-US
 Publisher: Borab55
 PublisherUrl: https://github.com/Borab55
@@ -22,6 +22,6 @@ Tags:
   - thermal
   - battery
   - hardware-monitoring
-ReleaseNotesUrl: https://github.com/Borab55/omvix-hub/releases/tag/v0.8.1
+ReleaseNotesUrl: https://github.com/Borab55/omvix-hub/releases/tag/v0.9.0
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

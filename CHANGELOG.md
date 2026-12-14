@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en.json/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-14
+
 ### Added
 - **Runtime Location & Mode Visibility (`omvix-core`, `omvix-windows`, `omvix-hub`):** Added `AppRuntimeMode` (`Installed`, `Portable`, `CustomLocation`), `current_exe_path` tracking in `InstalledCopyStatus`, and a dedicated **Runtime Location & Version** card in Settings with active version badge, mode badge, running binary path, and `Program Files` copy status.
 - **Portable Mode (`portable.flag`) (`omvix-core`, `omvix-windows`, `omvix-hub`):** When `portable.flag` exists next to `omvix-hub.exe`, routes `config.toml`, `crash_guard.json`, `battery_health_history.json`, and rotating logs to `<exe_dir>/data/` and `<exe_dir>/data/logs/`, skips `Program Files` copying & autostart repair, and reflects Portable status cleanly in Settings.
