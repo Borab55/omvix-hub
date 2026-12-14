@@ -6,8 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -36,8 +35,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:GITHUB_REF_NAME
-          if ($tag -notmatch '^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
-            throw "Release tag '$tag' does not match v<semver> (e.g. v0.6.0-beta.1 or v0.6.0)."
+          if ($tag -notmatch '^v((0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?)$') {
+            throw "Release tag '$tag' does not match v<semver> (SemVer 2.0.0, e.g. v0.6.0-beta.1 or v0.6.0)."
           }
           $tagVer = $Matches[1]
           $cargoToml = Get-Content -Raw -Path 'Cargo.toml'
@@ -54,15 +53,22 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Audit for bare Command::new, LoadLibraryW, and Nvml::init
+      - name: Audit for bare Command::new, LoadLibrary, and Nvml::init
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $rsFiles = Get-ChildItem -Recurse -Include *.rs -Path crates
-          $hits = Select-String -Path $rsFiles -Pattern 'Command::new\(\s*"[^"\\:]+\.exe"|\bLoadLibraryW\b|\bNvml::init\b'
-          if ($hits) {
-            $hits | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
-            throw 'Forbidden bare system binary invocation or unsafe LoadLibraryW/Nvml::init found.'
+          $pattern = '(?s)Command::new\(\s*"[^"\\:]+"|\bLoadLibrary(?:A|W|ExA)\b|\bNvml::init\b'
+          $hits = @()
+          foreach ($f in $rsFiles) {
+            $raw = Get-Content -Raw -LiteralPath $f.FullName
+            if ($raw -match $pattern) {
+              $hits += "$($f.FullName): $($Matches[0])"
+            }
+          }
+          if ($hits.Count -gt 0) {
+            $hits | ForEach-Object { Write-Host $_ }
+            throw 'Forbidden bare system binary invocation or unsafe LoadLibrary/Nvml::init found.'
           }
 
       - name: Run Clippy (-D warnings)
@@ -75,6 +81,9 @@ jobs:
     name: Build Release & Publish GitHub Release
     runs-on: windows-latest
     needs: verify
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
 
@@ -142,7 +151,7 @@ jobs:
             throw "omvix-hub.exe --smoke-test exited with code $($proc.ExitCode)"
           }
 
-          $expectedVer = $env:GITHUB_REF_NAME.TrimStart('v')
+          $expectedVer = $env:GITHUB_REF_NAME -replace '^v', ''
           $cliVer = (& '.\target\release\omvix-cli.exe' --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0 -or $cliVer -ne "omvix-cli $expectedVer") {
             throw "Unexpected omvix-cli --version output: '$cliVer' (expected 'omvix-cli $expectedVer', exit=$LASTEXITCODE)"
@@ -153,41 +162,40 @@ jobs:
         id: signing_cfg
         shell: pwsh
         env:
-          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
-          SIGNPATH_PROJECT_SLUG: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
-          SIGNPATH_SIGNING_POLICY_SLUG: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
-          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ secrets.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
-          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
-          AZURE_TRUSTED_SIGNING_CERT_PROFILE: ${{ secrets.AZURE_TRUSTED_SIGNING_CERT_PROFILE }}
+          HAS_SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID != '' }}
+          HAS_SIGNPATH_PROJECT_SLUG: ${{ secrets.SIGNPATH_PROJECT_SLUG != '' }}
+          HAS_SIGNPATH_SIGNING_POLICY_SLUG: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG != '' }}
+          HAS_SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+          HAS_AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID != '' }}
+          HAS_AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID != '' }}
+          HAS_AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID != '' }}
+          HAS_AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT != '' }}
+          HAS_AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT != '' }}
+          HAS_AZURE_TRUSTED_SIGNING_CERT_PROFILE: ${{ secrets.AZURE_TRUSTED_SIGNING_CERT_PROFILE != '' }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+          $ver = $env:GITHUB_REF_NAME -replace '^v', ''
           $setupName = "OmvixHub-v$ver-Setup.exe"
 
-          $missingAzure = @(
-            $env:AZURE_CLIENT_ID,
-            $env:AZURE_TENANT_ID,
-            $env:AZURE_SUBSCRIPTION_ID,
-            $env:AZURE_TRUSTED_SIGNING_ENDPOINT,
-            $env:AZURE_TRUSTED_SIGNING_ACCOUNT,
-            $env:AZURE_TRUSTED_SIGNING_CERT_PROFILE
-          ) | Where-Object { [string]::IsNullOrWhiteSpace($_) }
+          $azureReady = @(
+            $env:HAS_AZURE_CLIENT_ID,
+            $env:HAS_AZURE_TENANT_ID,
+            $env:HAS_AZURE_SUBSCRIPTION_ID,
+            $env:HAS_AZURE_TRUSTED_SIGNING_ENDPOINT,
+            $env:HAS_AZURE_TRUSTED_SIGNING_ACCOUNT,
+            $env:HAS_AZURE_TRUSTED_SIGNING_CERT_PROFILE
+          ) | Where-Object { $_ -ne 'true' }
 
-          $missingSignPath = @(
-            $env:SIGNPATH_ORGANIZATION_ID,
-            $env:SIGNPATH_PROJECT_SLUG,
-            $env:SIGNPATH_SIGNING_POLICY_SLUG,
-            $env:SIGNPATH_API_TOKEN
-          ) | Where-Object { [string]::IsNullOrWhiteSpace($_) }
+          $signPathReady = @(
+            $env:HAS_SIGNPATH_ORGANIZATION_ID,
+            $env:HAS_SIGNPATH_PROJECT_SLUG,
+            $env:HAS_SIGNPATH_SIGNING_POLICY_SLUG,
+            $env:HAS_SIGNPATH_API_TOKEN
+          ) | Where-Object { $_ -ne 'true' }
 
-          if ($missingAzure.Count -eq 0) {
+          if ($azureReady.Count -eq 0) {
             $provider = 'azure'
-          } elseif ($missingSignPath.Count -eq 0) {
+          } elseif ($signPathReady.Count -eq 0) {
             $provider = 'signpath'
           } else {
             $provider = 'none'
@@ -268,12 +276,28 @@ jobs:
             Copy-Item $match.FullName (Join-Path 'dist\bin-stage' $exe) -Force
           }
 
-      - name: Compile Inno Setup installer
+      - name: Verify Authenticode signatures on release binaries
+        if: steps.signing_cfg.outputs.provider != 'none'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $ver = '${{ steps.signing_cfg.outputs.version }}'
-          $setupName = '${{ steps.signing_cfg.outputs.setup_name }}'
+          foreach ($exe in @('dist\bin-stage\omvix-hub.exe', 'dist\bin-stage\omvix-cli.exe')) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $exe
+            if ($sig.Status -ne 'Valid') {
+              throw "Authenticode signature verification failed for ${exe}: Status=$($sig.Status) ($($sig.StatusMessage))"
+            }
+            Write-Host "Verified Authenticode signature for ${exe}: $($sig.SignerCertificate.Subject)"
+          }
+
+      - name: Compile Inno Setup installer
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.signing_cfg.outputs.version }}
+          SETUP_NAME: ${{ steps.signing_cfg.outputs.setup_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:RELEASE_VERSION
+          $setupName = $env:SETUP_NAME
 
           $iscc = @(
             "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
@@ -284,7 +308,7 @@ jobs:
             if ($cmd) { $iscc = $cmd.Source }
           }
           if (-not $iscc) {
-            choco install innosetup -y --no-progress
+            choco install innosetup --version=6.4.3 -y --no-progress
             if ($LASTEXITCODE -ne 0) {
               throw "Failed installing Inno Setup via choco ($LASTEXITCODE)"
             }
@@ -345,20 +369,38 @@ jobs:
       - name: Apply SignPath signed installer
         if: steps.signing_cfg.outputs.provider == 'signpath'
         shell: pwsh
+        env:
+          SETUP_NAME: ${{ steps.signing_cfg.outputs.setup_name }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $setupName = '${{ steps.signing_cfg.outputs.setup_name }}'
+          $setupName = $env:SETUP_NAME
           $match = Get-ChildItem -Path 'dist\signed-setup' -Recurse -Filter $setupName | Select-Object -First 1
           if (-not $match) {
             throw "Signed installer '$setupName' missing in dist\signed-setup"
           }
           Copy-Item $match.FullName (Join-Path 'dist\setup-stage' $setupName) -Force
 
-      - name: Package final release assets & SHA256SUMS.txt
+      - name: Verify Authenticode signature on installer
+        if: steps.signing_cfg.outputs.provider != 'none'
         shell: pwsh
+        env:
+          SETUP_NAME: ${{ steps.signing_cfg.outputs.setup_name }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $setupName = '${{ steps.signing_cfg.outputs.setup_name }}'
+          $setupExe = Join-Path 'dist\setup-stage' $env:SETUP_NAME
+          $sig = Get-AuthenticodeSignature -LiteralPath $setupExe
+          if ($sig.Status -ne 'Valid') {
+            throw "Authenticode signature verification failed for ${setupExe}: Status=$($sig.Status) ($($sig.StatusMessage))"
+          }
+          Write-Host "Verified Authenticode signature for ${setupExe}: $($sig.SignerCertificate.Subject)"
+
+      - name: Package final release assets & SHA256SUMS.txt
+        shell: pwsh
+        env:
+          SETUP_NAME: ${{ steps.signing_cfg.outputs.setup_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setupName = $env:SETUP_NAME
 
           Copy-Item 'dist\bin-stage\omvix-hub.exe' 'dist\omvix-hub.exe' -Force
           Copy-Item 'dist\bin-stage\omvix-cli.exe' 'dist\omvix-cli.exe' -Force
@@ -394,13 +436,15 @@ jobs:
 
       - name: Generate WinGet manifests for release
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.signing_cfg.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $ver = '${{ steps.signing_cfg.outputs.version }}'
+          $ver = $env:RELEASE_VERSION
           $setupAsset = "dist\OmvixHub-v$ver-Setup.exe"
           $outDir = "winget-dist\manifests\b\Borab55\OmvixHub\$ver"
 
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-winget-manifest.ps1 `
+          & .\scripts\update-winget-manifest.ps1 `
             -Version $ver `
             -InstallerPath $setupAsset `
             -OutputDir $outDir `
@@ -425,7 +469,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:GITHUB_REF_NAME
-          $ver = $tag.TrimStart('v')
+          $ver = $tag -replace '^v', ''
           $escapedVer = [regex]::Escape($ver)
           $changelog = Get-Content -Raw -Path 'CHANGELOG.md'
           $m = [regex]::Match($changelog, "(?ms)^## \[$escapedVer\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)")
@@ -464,7 +508,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:GITHUB_REF_NAME
-          $ver = $tag.TrimStart('v')
+          $ver = $tag -replace '^v', ''
           $setupAsset = "dist\OmvixHub-v$ver-Setup.exe"
           $isPrerelease = $tag -match '-'
           $assets = @(

@@ -12,6 +12,9 @@ on:
       - dev
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -37,15 +40,22 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Audit for bare Command::new, LoadLibraryW, and Nvml::init
+      - name: Audit for bare Command::new, LoadLibrary, and Nvml::init
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $rsFiles = Get-ChildItem -Recurse -Include *.rs -Path crates
-          $hits = Select-String -Path $rsFiles -Pattern 'Command::new\(\s*"[^"\\:]+\.exe"|\bLoadLibraryW\b|\bNvml::init\b'
-          if ($hits) {
-            $hits | ForEach-Object { Write-Host "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
-            throw 'Forbidden bare system binary invocation or unsafe LoadLibraryW/Nvml::init found.'
+          $pattern = '(?s)Command::new\(\s*"[^"\\:]+"|\bLoadLibrary(?:A|W|ExA)\b|\bNvml::init\b'
+          $hits = @()
+          foreach ($f in $rsFiles) {
+            $raw = Get-Content -Raw -LiteralPath $f.FullName
+            if ($raw -match $pattern) {
+              $hits += "$($f.FullName): $($Matches[0])"
+            }
+          }
+          if ($hits.Count -gt 0) {
+            $hits | ForEach-Object { Write-Host $_ }
+            throw 'Forbidden bare system binary invocation or unsafe LoadLibrary/Nvml::init found.'
           }
 
       - name: Run Clippy (-D warnings)
@@ -64,7 +74,7 @@ jobs:
             throw 'Could not parse [workspace.package].version from Cargo.toml'
           }
           $ver = $m.Groups[1].Value
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\update-winget-manifest.ps1 -Version $ver -ValidateOnly
+          & .\scripts\update-winget-manifest.ps1 -Version $ver -ValidateOnly
           if ($LASTEXITCODE -ne 0) {
             throw "WinGet manifest validation failed with exit code $LASTEXITCODE"
           }
@@ -72,7 +82,6 @@ jobs:
   release-and-dll-audit:
     name: Release Build, MinGW DLL Audit & Clean Smoke Test
     runs-on: windows-latest
-    needs: check-and-test
     steps:
       - uses: actions/checkout@v4
 
@@ -159,7 +168,7 @@ jobs:
             if ($cmd) { $iscc = $cmd.Source }
           }
           if (-not $iscc) {
-            choco install innosetup -y --no-progress
+            choco install innosetup --version=6.4.3 -y --no-progress
             if ($LASTEXITCODE -ne 0) {
               throw "Failed installing Inno Setup via choco ($LASTEXITCODE)"
             }
@@ -173,16 +182,16 @@ jobs:
           }
 
           $cargoToml = Get-Content -Raw 'Cargo.toml'
-          $m = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')
+          $m = [regex]::Match($cargoToml, '(?ms)^\[workspace\.package\]\s.*?^version\s*=\s*"([^"]+)"')
           if (-not $m.Success) {
-            throw 'Could not parse workspace version from Cargo.toml'
+            throw 'Could not parse [workspace.package].version from Cargo.toml'
           }
           $ver = $m.Groups[1].Value
           $binDir = (Resolve-Path 'target\release').Path
           $outDir = Join-Path $binDir 'ci-installer'
           New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
-          & $iscc "/DAppVersion=$ver" "/DBinDir=$binDir" "/DOutputDir=$outDir" 'installer\omvix-hub.iss'
+          & $iscc "/DAppVersion=$ver" "/DBinDir=$binDir" "/DOutputDir=$outDir" '/DSetupCompression=zip/1' 'installer\omvix-hub.iss'
           if ($LASTEXITCODE -ne 0) {
             throw "ISCC.exe failed with exit code $LASTEXITCODE"
           }
@@ -225,12 +234,17 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
       - name: Check core and linux crates
-        run: cargo check -p omvix-core -p omvix-linux --all-targets
+        run: cargo check -p omvix-core -p omvix-linux --all-targets --locked
+
+      - name: Run Clippy (-D warnings)
+        run: cargo clippy -p omvix-core -p omvix-linux --all-targets --locked -- -D warnings
 
       - name: Run core and linux unit tests
-        run: cargo test -p omvix-core -p omvix-linux
+        run: cargo test -p omvix-core -p omvix-linux --locked

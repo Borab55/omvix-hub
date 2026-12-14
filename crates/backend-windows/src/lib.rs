@@ -51,7 +51,9 @@ pub mod wmi_bios;
 #[cfg(windows)]
 mod wmi_com;
 
+#[cfg(windows)]
 use chrono::Utc;
+#[cfg(windows)]
 use omvix_core::boards::lookup_board;
 #[cfg(not(windows))]
 use omvix_core::OmvixError;

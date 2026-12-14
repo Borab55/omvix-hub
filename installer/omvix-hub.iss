@@ -7,6 +7,15 @@
 #ifndef OutputDir
   #define OutputDir "..\dist"
 #endif
+#ifndef SetupCompression
+  #define SetupCompression "lzma2/ultra64"
+#endif
+#define DashPos Pos("-", AppVersion)
+#if DashPos > 0
+  #define NumericAppVersion Copy(AppVersion, 1, DashPos - 1)
+#else
+  #define NumericAppVersion AppVersion
+#endif
 
 [Setup]
 AppId={{9E3A6C84-4D2B-4F8E-9C1A-7B5E2D4A8F10}
@@ -18,6 +27,8 @@ AppPublisherURL=https://github.com/Borab55/omvix-hub
 AppSupportURL=https://github.com/Borab55/omvix-hub/issues
 AppUpdatesURL=https://github.com/Borab55/omvix-hub/releases
 DefaultDirName={autopf}\OmvixHub
+DisableDirPage=yes
+UsePreviousAppDir=no
 DefaultGroupName=Omvix Hub
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
@@ -25,7 +36,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutputDir}
 OutputBaseFilename=OmvixHub-v{#AppVersion}-Setup
-Compression=lzma2/ultra64
+Compression={#SetupCompression}
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\omvix-hub.exe
@@ -33,7 +44,7 @@ UninstallDisplayName=Omvix Hub
 CloseApplications=yes
 CloseApplicationsFilter=omvix-hub.exe,omvix-cli.exe
 RestartApplications=no
-VersionInfoVersion={#AppVersion}.0
+VersionInfoVersion={#NumericAppVersion}.0
 VersionInfoProductName=Omvix Hub
 #ifdef UseSignTool
 SignTool=omvix_sign $f
@@ -76,6 +87,7 @@ Filename: "{app}\omvix-hub.exe"; Parameters: "{code:GetUninstallCleanupParams}";
 Type: files; Name: "{app}\omvix-hub.exe.old*"
 Type: files; Name: "{app}\omvix-battery-svc.exe"
 Type: filesandordirs; Name: "{app}\pawnio"
+Type: filesandordirs; Name: "{app}\.update_staging"
 
 [Code]
 var
@@ -87,7 +99,7 @@ var
   ResultCode: Integer;
 begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM omvix-hub.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  if ResultCode = 0 then
+  if ResultCode <> 128 then
   begin
     Sleep(1200);
     Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM omvix-hub.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -99,24 +111,52 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
-  SvcExe: String;
+  Attempt: Integer;
+  SvcStopped: Boolean;
+  SvcExe, SelectedDir, ExpectedDir: String;
 begin
+  SelectedDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  ExpectedDir := RemoveBackslashUnlessRoot(ExpandConstant('{autopf}\OmvixHub'));
+  if CompareText(SelectedDir, ExpectedDir) <> 0 then
+  begin
+    Result := 'Omvix Hub installer must install strictly to ' + ExpectedDir + ' (custom /DIR overrides are not permitted).';
+    Exit;
+  end;
+
   ServiceWasRunning := False;
   StopRunningGuiInstances();
 
   SvcExe := ExpandConstant('{app}\omvix-battery-svc.exe');
   if FileExists(SvcExe) then
   begin
+    SvcStopped := False;
     if Exec(ExpandConstant('{sys}\sc.exe'), 'stop OmvixBatteryService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     begin
-      if ResultCode = 0 then
-      begin
+      if (ResultCode = 0) or (ResultCode = 1061) then
         ServiceWasRunning := True;
-        Sleep(1500);
+      if (ResultCode = 1062) or (ResultCode = 1060) then
+        SvcStopped := True;
+    end;
+    if not SvcStopped then
+    begin
+      for Attempt := 1 to 20 do
+      begin
+        Sleep(500);
+        if Exec(ExpandConstant('{sys}\sc.exe'), 'stop OmvixBatteryService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+        begin
+          if (ResultCode = 1062) or (ResultCode = 1060) then
+          begin
+            SvcStopped := True;
+            Break;
+          end;
+        end;
       end;
     end;
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM omvix-battery-svc.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Sleep(300);
+    if not SvcStopped then
+    begin
+      Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM omvix-battery-svc.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Sleep(300);
+    end;
   end;
 
   Result := '';
@@ -125,6 +165,8 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
+  Attempt: Integer;
+  Copied: Boolean;
   MainExe, SvcExe: String;
 begin
   if CurStep = ssPostInstall then
@@ -133,8 +175,19 @@ begin
     SvcExe := ExpandConstant('{app}\omvix-battery-svc.exe');
     if (ServiceWasRunning or FileExists(SvcExe)) and FileExists(MainExe) then
     begin
-      FileCopy(MainExe, SvcExe, False);
-      if ServiceWasRunning then
+      Copied := False;
+      for Attempt := 1 to 5 do
+      begin
+        if FileCopy(MainExe, SvcExe, False) then
+        begin
+          Copied := True;
+          Break;
+        end;
+        Sleep(400);
+      end;
+      if not Copied then
+        Log('Failed to overwrite omvix-battery-svc.exe after 5 attempts');
+      if ServiceWasRunning and (Copied or FileExists(SvcExe)) then
         Exec(ExpandConstant('{sys}\sc.exe'), 'start OmvixBatteryService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end;
   end;

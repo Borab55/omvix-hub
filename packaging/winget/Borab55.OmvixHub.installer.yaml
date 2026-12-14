@@ -6,13 +6,14 @@ Platform:
 MinimumOSVersion: 10.0.17763.0
 InstallerType: inno
 Scope: machine
+ElevationRequirement: elevationRequired
 InstallModes:
   - interactive
   - silent
   - silentWithProgress
 InstallerSwitches:
-  Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
-  SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
+  Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-
+  SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART /SP-
 UpgradeBehavior: install
 ReleaseDate: 2026-12-12
 AppsAndFeaturesEntries:

@@ -11,7 +11,7 @@ param(
 
     [string]$OutputDir,
 
-    [string]$ReleaseDate = (Get-Date -Format 'yyyy-MM-dd'),
+    [string]$ReleaseDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd'),
 
     [switch]$ValidateOnly,
 
@@ -20,9 +20,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$cleanVersion = $Version.Trim().TrimStart('v', 'V')
-if ($cleanVersion -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
-    throw "Invalid SemVer version '$Version' (normalized '$cleanVersion')."
+$cleanVersion = $Version.Trim() -replace '^[vV]', ''
+if ($cleanVersion -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$') {
+    throw "Invalid SemVer 2.0.0 version '$Version' (normalized '$cleanVersion')."
 }
 
 $expectedFiles = @(
@@ -32,24 +32,42 @@ $expectedFiles = @(
     'Borab55.OmvixHub.locale.tr-TR.yaml'
 )
 
-if (-not (Test-Path -LiteralPath $ManifestDir)) {
-    throw "Manifest directory not found: $ManifestDir"
+$resolvedManifestDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ManifestDir)
+if (-not (Test-Path -LiteralPath $resolvedManifestDir)) {
+    throw "Manifest directory not found: $resolvedManifestDir"
 }
 
 $targetDir = if ($ValidateOnly) {
-    $ManifestDir
+    $resolvedManifestDir
 } elseif (-not [string]::IsNullOrWhiteSpace($OutputDir)) {
-    $OutputDir
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
 } else {
-    $ManifestDir
+    $resolvedManifestDir
+}
+
+function Set-YamlField {
+    param(
+        [string]$Text,
+        [string]$Pattern,
+        [string]$Replacement,
+        [string]$FileName,
+        [string]$FieldName
+    )
+    $rx = [regex]::new($Pattern)
+    if (-not $rx.IsMatch($Text)) {
+        throw "Failed updating ${FileName}: expected field matching '$FieldName' was not found."
+    }
+    $safeReplacement = $Replacement.Replace('$', '$$')
+    return $rx.Replace($Text, $safeReplacement)
 }
 
 if (-not $ValidateOnly) {
     if (-not [string]::IsNullOrWhiteSpace($InstallerPath)) {
-        if (-not (Test-Path -LiteralPath $InstallerPath)) {
-            throw "Installer binary not found: $InstallerPath"
+        $resolvedInstallerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallerPath)
+        if (-not (Test-Path -LiteralPath $resolvedInstallerPath)) {
+            throw "Installer binary not found: $resolvedInstallerPath"
         }
-        $InstallerSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $InstallerPath).Hash.ToUpperInvariant()
+        $InstallerSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $resolvedInstallerPath).Hash.ToUpperInvariant()
     }
 
     if ([string]::IsNullOrWhiteSpace($InstallerSha256)) {
@@ -63,39 +81,53 @@ if (-not $ValidateOnly) {
     if ($RequireNonZeroHash -and $normalizedHash -eq ('0' * 64)) {
         throw 'InstallerSha256 cannot be all zeros when -RequireNonZeroHash is set.'
     }
-    if ($ReleaseDate -notmatch '^\d{4}-\d{2}-\d{2}$') {
-        throw "ReleaseDate must use YYYY-MM-DD format; got '$ReleaseDate'."
+    $parsedDate = [datetime]::MinValue
+    if (-not [datetime]::TryParseExact($ReleaseDate, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$parsedDate)) {
+        throw "ReleaseDate must be a valid calendar date in YYYY-MM-DD format; got '$ReleaseDate'."
+    }
+
+    $expectedUrl = "https://github.com/Borab55/omvix-hub/releases/download/v$cleanVersion/OmvixHub-v$cleanVersion-Setup.exe"
+    $expectedNotesUrl = "https://github.com/Borab55/omvix-hub/releases/tag/v$cleanVersion"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $renderedManifests = [ordered]@{}
+
+    foreach ($fileName in $expectedFiles) {
+        $srcFile = Join-Path $resolvedManifestDir $fileName
+        if (-not (Test-Path -LiteralPath $srcFile)) {
+            throw "Missing manifest file: $srcFile"
+        }
+        $content = Get-Content -Raw -LiteralPath $srcFile -Encoding UTF8
+        $content = $content -replace "`r`n", "`n"
+        $content = Set-YamlField -Text $content -Pattern '(?m)^PackageVersion:\s*.+$' -Replacement "PackageVersion: $cleanVersion" -FileName $fileName -FieldName 'PackageVersion'
+
+        if ($fileName -eq 'Borab55.OmvixHub.installer.yaml') {
+            $content = Set-YamlField -Text $content -Pattern '(?m)^ReleaseDate:\s*.+$' -Replacement "ReleaseDate: $ReleaseDate" -FileName $fileName -FieldName 'ReleaseDate'
+            $content = Set-YamlField -Text $content -Pattern '(?m)^(\s*InstallerUrl:\s*).+$' -Replacement "`${1}$expectedUrl" -FileName $fileName -FieldName 'InstallerUrl'
+            $content = Set-YamlField -Text $content -Pattern '(?m)^(\s*InstallerSha256:\s*).+$' -Replacement "`${1}$normalizedHash" -FileName $fileName -FieldName 'InstallerSha256'
+        }
+
+        if ($fileName -like '*.locale.*.yaml') {
+            $content = Set-YamlField -Text $content -Pattern '(?m)^ReleaseNotesUrl:\s*.+$' -Replacement "ReleaseNotesUrl: $expectedNotesUrl" -FileName $fileName -FieldName 'ReleaseNotesUrl'
+        }
+
+        $renderedManifests[$fileName] = $content
     }
 
     if (-not (Test-Path -LiteralPath $targetDir)) {
         New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
     }
 
-    $expectedUrl = "https://github.com/Borab55/omvix-hub/releases/download/v$cleanVersion/OmvixHub-v$cleanVersion-Setup.exe"
-    $expectedNotesUrl = "https://github.com/Borab55/omvix-hub/releases/tag/v$cleanVersion"
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-
     foreach ($fileName in $expectedFiles) {
-        $srcFile = Join-Path $ManifestDir $fileName
-        if (-not (Test-Path -LiteralPath $srcFile)) {
-            throw "Missing manifest file: $srcFile"
-        }
-        $content = Get-Content -Raw -LiteralPath $srcFile -Encoding UTF8
-        $content = $content -replace "`r`n", "`n"
-        $content = [regex]::Replace($content, '(?m)^PackageVersion:\s*.+$', "PackageVersion: $cleanVersion")
-
-        if ($fileName -eq 'Borab55.OmvixHub.installer.yaml') {
-            $content = [regex]::Replace($content, '(?m)^ReleaseDate:\s*.+$', "ReleaseDate: $ReleaseDate")
-            $content = [regex]::Replace($content, '(?m)^(\s*InstallerUrl:\s*).+$', "`${1}$expectedUrl")
-            $content = [regex]::Replace($content, '(?m)^(\s*InstallerSha256:\s*).+$', "`${1}$normalizedHash")
-        }
-
-        if ($fileName -like '*.locale.*.yaml') {
-            $content = [regex]::Replace($content, '(?m)^ReleaseNotesUrl:\s*.+$', "ReleaseNotesUrl: $expectedNotesUrl")
-        }
-
         $dstFile = Join-Path $targetDir $fileName
-        [System.IO.File]::WriteAllText($dstFile, $content, $utf8NoBom)
+        $tmpFile = "$dstFile.$([System.Guid]::NewGuid().ToString('N')).tmp"
+        try {
+            [System.IO.File]::WriteAllText($tmpFile, $renderedManifests[$fileName], $utf8NoBom)
+            Move-Item -LiteralPath $tmpFile -Destination $dstFile -Force
+        } finally {
+            if (Test-Path -LiteralPath $tmpFile) {
+                Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
 
     Write-Host "Updated WinGet manifests for v$cleanVersion (SHA256=$normalizedHash) in $targetDir"
@@ -128,8 +160,16 @@ foreach ($fileName in $expectedFiles) {
         if ($text -notmatch '(?m)^InstallerType:\s*inno\r?$') {
             throw "Validation failed in ${fileName}: InstallerType must be inno"
         }
+        if ($text -notmatch '(?m)^ElevationRequirement:\s*elevationRequired\r?$') {
+            throw "Validation failed in ${fileName}: missing ElevationRequirement: elevationRequired"
+        }
         if ($text -notmatch '(?m)^\s*Silent:\s*/VERYSILENT\b') {
             throw "Validation failed in ${fileName}: missing /VERYSILENT silent switch"
+        }
+        $dm = [regex]::Match($text, '(?m)^ReleaseDate:\s*(\d{4}-\d{2}-\d{2})\r?$')
+        $foundDate = [datetime]::MinValue
+        if (-not $dm.Success -or -not [datetime]::TryParseExact($dm.Groups[1].Value, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$foundDate)) {
+            throw "Validation failed in ${fileName}: ReleaseDate missing or invalid YYYY-MM-DD calendar date"
         }
         if ($text -notmatch "(?m)^\s*InstallerUrl:\s*$([regex]::Escape($expectedUrl))\r?$") {
             throw "Validation failed in ${fileName}: InstallerUrl mismatch (expected $expectedUrl)"

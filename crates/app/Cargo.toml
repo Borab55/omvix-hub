@@ -11,14 +11,14 @@ omvix-core = { path = "../core" }
 eframe.workspace = true
 egui.workspace = true
 tray-icon.workspace = true
-raw-window-handle = "0.6"
+raw-window-handle.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 omvix-windows = { path = "../backend-windows" }
-windows = { version = "0.58", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_System_Threading",
@@ -26,6 +26,3 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-omvix-linux = { path = "../backend-linux" }

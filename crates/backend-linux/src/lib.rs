@@ -12,8 +12,12 @@ use omvix_core::boards::lookup_board;
 use omvix_core::{
     DiagnosticReport, DiagnosticsBackend, OmvixError, Result, SecurityStatus, SystemIdentity,
 };
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
+
+const DMI_READ_CAP_BYTES: u64 = 512;
+const PROC_STATUS_READ_CAP_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Default)]
 pub struct LinuxDiagnosticsBackend;
@@ -23,11 +27,53 @@ impl LinuxDiagnosticsBackend {
         Self
     }
 
+    fn is_valid_dmi_field(field: &str) -> bool {
+        !field.is_empty()
+            && field.len() <= 64
+            && field
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+    }
+
+    fn read_capped_string(path: &Path, max_bytes: u64) -> Option<String> {
+        let file = File::open(path).ok()?;
+        let mut buf = Vec::new();
+        file.take(max_bytes).read_to_end(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+
     fn read_dmi(field: &str) -> String {
+        if !Self::is_valid_dmi_field(field) {
+            return String::new();
+        }
         let path = Path::new("/sys/class/dmi/id").join(field);
-        fs::read_to_string(path)
+        Self::read_capped_string(&path, DMI_READ_CAP_BYTES)
             .map(|s| s.trim().to_string())
             .unwrap_or_default()
+    }
+
+    fn parse_uid_is_root(status_text: &str) -> bool {
+        for line in status_text.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                // Fields on Uid line: Real, Effective, Saved, Filesystem.
+                let mut fields = rest.split_whitespace();
+                let _real = fields.next();
+                if let Some(effective) = fields.next() {
+                    return effective == "0";
+                }
+            }
+        }
+        false
+    }
+
+    fn detect_is_admin() -> bool {
+        if let Some(content) =
+            Self::read_capped_string(Path::new("/proc/self/status"), PROC_STATUS_READ_CAP_BYTES)
+        {
+            return Self::parse_uid_is_root(&content);
+        }
+        // Avoid raw libc calls; /proc/self/status fallback returns false if unavailable.
+        fs::metadata("/proc/self/status").is_ok() && false
     }
 }
 
@@ -55,6 +101,7 @@ impl DiagnosticsBackend for LinuxDiagnosticsBackend {
 
         let hp_wmi_loaded = Path::new("/sys/devices/platform/hp-wmi").exists();
         let acpi_call_present = Path::new("/proc/acpi/call").exists();
+        let is_admin = Self::detect_is_admin();
 
         Ok(DiagnosticReport {
             generated_at: Utc::now(),
@@ -62,7 +109,7 @@ impl DiagnosticsBackend for LinuxDiagnosticsBackend {
             identity,
             matched_board,
             security: SecurityStatus {
-                is_admin: false,
+                is_admin,
                 vbs_status: None,
                 hvci_running: false,
                 pawn_io_installed: false,
@@ -76,5 +123,50 @@ impl DiagnosticsBackend for LinuxDiagnosticsBackend {
             conflict_services: Vec::new(),
             probes: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn validates_dmi_field_names_strictly() {
+        assert!(LinuxDiagnosticsBackend::is_valid_dmi_field("board_name"));
+        assert!(LinuxDiagnosticsBackend::is_valid_dmi_field("sys_vendor"));
+        assert!(!LinuxDiagnosticsBackend::is_valid_dmi_field(""));
+        assert!(!LinuxDiagnosticsBackend::is_valid_dmi_field(
+            "../etc/passwd"
+        ));
+        assert!(!LinuxDiagnosticsBackend::is_valid_dmi_field("board/name"));
+        assert!(!LinuxDiagnosticsBackend::is_valid_dmi_field("board\\name"));
+        assert!(!LinuxDiagnosticsBackend::is_valid_dmi_field("BOARD_NAME"));
+    }
+
+    #[test]
+    fn capped_reader_truncates_oversized_files() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("omvix_linux_cap_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let file_path = dir.join("oversized.txt");
+        {
+            let mut f = File::create(&file_path).unwrap();
+            f.write_all(&vec![b'A'; 1024]).unwrap();
+        }
+        let read_back = LinuxDiagnosticsBackend::read_capped_string(&file_path, DMI_READ_CAP_BYTES)
+            .expect("capped read");
+        assert_eq!(read_back.len(), DMI_READ_CAP_BYTES as usize);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_uid_is_root_checks_effective_uid() {
+        let root_status = "Name:\tomvix-cli\nUid:\t1000\t0\t0\t0\nGid:\t1000\t0\t0\t0\n";
+        assert!(LinuxDiagnosticsBackend::parse_uid_is_root(root_status));
+
+        let user_status = "Name:\tomvix-cli\nUid:\t1000\t1000\t1000\t1000\n";
+        assert!(!LinuxDiagnosticsBackend::parse_uid_is_root(user_status));
+        assert!(!LinuxDiagnosticsBackend::parse_uid_is_root(""));
     }
 }
