@@ -14,14 +14,15 @@ use sysinfo::{
     CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System,
 };
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW, DIGCF_PRESENT, GUID_DEVCLASS_DISPLAY,
-    SP_DEVINFO_DATA,
+    CM_Get_DevNode_PropertyW, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
+    SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW, CR_SUCCESS,
+    DIGCF_PRESENT, GUID_DEVCLASS_DISPLAY, SP_DEVINFO_DATA,
 };
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_PowerData, DEVPROPTYPE};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
 const EC_POLL_INTERVAL: Duration = Duration::from_millis(1000);
+const PNP_POWER_CACHE_TTL: Duration = Duration::from_millis(500);
 
 struct TelemetryState {
     sys: System,
@@ -31,6 +32,8 @@ struct TelemetryState {
     nvml_last_attempt: Option<Instant>,
     nvml_attempts: u8,
     last_nvml_poll: Option<Instant>,
+    cached_nvidia_devinst: Option<u32>,
+    last_pnp_check: Option<(Instant, GpuPowerState)>,
     gpu_smoother: GpuSampleSmoother,
     emi: Option<CpuEmiReader>,
     pawnio: Option<PawnIoCpuTempReader>,
@@ -107,16 +110,14 @@ pub fn parse_cm_power_data_state(buf: &[u8]) -> GpuPowerState {
     }
 }
 
-/// Queries the NVIDIA display adapter's PnP D-state via SetupAPI (`DEVPKEY_Device_PowerData`).
-/// Reading PnP metadata from Windows device manager state never wakes a GPU in RTD3/D3cold sleep.
-pub fn query_nvidia_pnp_power_state() -> GpuPowerState {
+fn query_nvidia_pnp_power_state_and_devinst() -> (GpuPowerState, Option<u32>) {
     let Ok(hdev) =
         (unsafe { SetupDiGetClassDevsW(Some(&GUID_DEVCLASS_DISPLAY), None, None, DIGCF_PRESENT) })
     else {
-        return GpuPowerState::Unknown;
+        return (GpuPowerState::Unknown, None);
     };
 
-    let mut found_sleeping = false;
+    let mut found_sleeping: Option<u32> = None;
     for idx in 0..32u32 {
         let mut dev_info = SP_DEVINFO_DATA {
             cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
@@ -154,13 +155,14 @@ pub fn query_nvidia_pnp_power_state() -> GpuPowerState {
             let used = (req_size as usize).min(data_buf.len());
             match parse_cm_power_data_state(&data_buf[..used]) {
                 GpuPowerState::AwakeD0 => {
+                    let devinst = dev_info.DevInst;
                     unsafe {
                         let _ = SetupDiDestroyDeviceInfoList(hdev);
                     }
-                    return GpuPowerState::AwakeD0;
+                    return (GpuPowerState::AwakeD0, Some(devinst));
                 }
                 GpuPowerState::SleepingD3 => {
-                    found_sleeping = true;
+                    found_sleeping = Some(dev_info.DevInst);
                 }
                 GpuPowerState::Unknown => {}
             }
@@ -170,11 +172,38 @@ pub fn query_nvidia_pnp_power_state() -> GpuPowerState {
     unsafe {
         let _ = SetupDiDestroyDeviceInfoList(hdev);
     }
-    if found_sleeping {
-        GpuPowerState::SleepingD3
+    if let Some(devinst) = found_sleeping {
+        (GpuPowerState::SleepingD3, Some(devinst))
     } else {
-        GpuPowerState::Unknown
+        (GpuPowerState::Unknown, None)
     }
+}
+
+fn query_devinst_pnp_power_state(devinst: u32) -> Option<GpuPowerState> {
+    let mut prop_type = DEVPROPTYPE::default();
+    let mut data_buf = [0u8; 64];
+    let mut req_size = data_buf.len() as u32;
+    let rc = unsafe {
+        CM_Get_DevNode_PropertyW(
+            devinst,
+            &DEVPKEY_Device_PowerData,
+            &mut prop_type,
+            Some(data_buf.as_mut_ptr()),
+            &mut req_size,
+            0,
+        )
+    };
+    if rc != CR_SUCCESS {
+        return None;
+    }
+    let used = (req_size as usize).min(data_buf.len());
+    Some(parse_cm_power_data_state(&data_buf[..used]))
+}
+
+/// Queries the NVIDIA display adapter's PnP D-state via SetupAPI (`DEVPKEY_Device_PowerData`).
+/// Reading PnP metadata from Windows device manager state never wakes a GPU in RTD3/D3cold sleep.
+pub fn query_nvidia_pnp_power_state() -> GpuPowerState {
+    query_nvidia_pnp_power_state_and_devinst().0
 }
 
 /// Filters NVML throttle bitmasks so thermal throttling always surfaces while transient idle P-state
@@ -520,7 +549,7 @@ impl WindowsTelemetryBackend {
     pub fn new() -> Self {
         let refresh = RefreshKind::nothing()
             .with_cpu(CpuRefreshKind::everything())
-            .with_memory(MemoryRefreshKind::everything());
+            .with_memory(MemoryRefreshKind::nothing().with_ram());
         let mut sys = System::new_with_specifics(refresh);
         sys.refresh_cpu_all();
         sys.refresh_memory();
@@ -540,6 +569,8 @@ impl WindowsTelemetryBackend {
                 nvml_last_attempt: None,
                 nvml_attempts: 0,
                 last_nvml_poll: None,
+                cached_nvidia_devinst: None,
+                last_pnp_check: None,
                 gpu_smoother: GpuSampleSmoother::default(),
                 emi,
                 pawnio,
@@ -719,6 +750,113 @@ impl WindowsTelemetryBackend {
         include_heavy_io: bool,
         allow_nvml: bool,
     ) -> Result<TelemetrySnapshot> {
+        // Prepare slow/sleep operations outside the TelemetryState mutex.
+        let (sleep_needed, try_pawnio, cached_devinst, cached_pnp_valid, try_nvml_pre) = {
+            let mut guard = self.state.lock().map_err(|_| {
+                omvix_core::OmvixError::Config("Telemetry mutex poisoned".to_string())
+            })?;
+
+            let sleep_dur = if !guard.first_sample_done {
+                let elapsed = guard.last_fast_refresh.elapsed();
+                let min_first = Duration::from_millis(75);
+                guard.first_sample_done = true;
+                (elapsed < min_first).then(|| min_first - elapsed)
+            } else {
+                None
+            };
+
+            let try_pawnio = if guard.pawnio.is_none()
+                && should_retry_init(
+                    guard.pawnio_attempts,
+                    3,
+                    guard.pawnio_last_attempt,
+                    Duration::from_secs(30),
+                ) {
+                guard.pawnio_attempts = guard.pawnio_attempts.saturating_add(1);
+                guard.pawnio_last_attempt = Some(Instant::now());
+                true
+            } else {
+                false
+            };
+
+            let cached_pnp_valid = guard
+                .last_pnp_check
+                .filter(|(ts, _)| ts.elapsed() < PNP_POWER_CACHE_TTL)
+                .map(|(_, st)| st);
+            let cached_devinst = guard.cached_nvidia_devinst;
+
+            let try_nvml_pre = allow_nvml
+                && cached_pnp_valid != Some(GpuPowerState::SleepingD3)
+                && guard.nvml.is_none()
+                && should_retry_init(
+                    guard.nvml_attempts,
+                    5,
+                    guard.nvml_last_attempt,
+                    Duration::from_secs(30),
+                );
+            if try_nvml_pre {
+                guard.nvml_attempts = guard.nvml_attempts.saturating_add(1);
+                guard.nvml_last_attempt = Some(Instant::now());
+            }
+
+            (
+                sleep_dur,
+                try_pawnio,
+                cached_devinst,
+                cached_pnp_valid,
+                try_nvml_pre,
+            )
+        };
+
+        if let Some(dur) = sleep_needed {
+            std::thread::sleep(dur);
+        }
+        let fresh_pawnio = if try_pawnio {
+            PawnIoCpuTempReader::open()
+        } else {
+            None
+        };
+        let pnp_update = if cached_pnp_valid.is_some() {
+            None
+        } else if let Some(devinst) = cached_devinst {
+            if let Some(st) = query_devinst_pnp_power_state(devinst) {
+                Some((st, Some(devinst)))
+            } else {
+                Some(query_nvidia_pnp_power_state_and_devinst())
+            }
+        } else {
+            Some(query_nvidia_pnp_power_state_and_devinst())
+        };
+        let fresh_pnp_state = pnp_update
+            .map(|(st, _)| st)
+            .unwrap_or_else(|| cached_pnp_valid.unwrap_or(GpuPowerState::Unknown));
+        let fresh_nvml = if try_nvml_pre && fresh_pnp_state != GpuPowerState::SleepingD3 {
+            let nvml_path = crate::paths::system_tool("nvml.dll");
+            if !nvml_path.is_file() {
+                tracing::debug!(
+                    path = %nvml_path.display(),
+                    "System32 nvml.dll not present; disabling NVML telemetry"
+                );
+                Some((None, true))
+            } else {
+                match Nvml::builder().lib_path(nvml_path.as_os_str()).init() {
+                    Ok(nvml) => {
+                        tracing::info!(
+                            path = %nvml_path.display(),
+                            "Initialized NVIDIA NVML telemetry"
+                        );
+                        Some((Some(nvml), false))
+                    }
+                    Err(err) => {
+                        tracing::debug!("NVML initialization skipped/unavailable: {err}");
+                        Some((None, false))
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
         let (
             cpu_usage_pct,
             cpu_temp_c,
@@ -755,15 +893,19 @@ impl WindowsTelemetryBackend {
                 omvix_core::OmvixError::Config("Telemetry mutex poisoned".to_string())
             })?;
 
-            // Wait briefly on only the very first sample so CLI 1-shot commands collect a real
-            // CPU usage & EMI power window; subsequent 0.1s polls have zero artificial delay.
-            if !guard.first_sample_done {
-                let elapsed = guard.last_fast_refresh.elapsed();
-                let min_first = Duration::from_millis(75);
-                if elapsed < min_first {
-                    std::thread::sleep(min_first - elapsed);
+            if let Some(reader) = fresh_pawnio {
+                guard.pawnio = Some(reader);
+            }
+            if let Some((st, devinst_opt)) = pnp_update {
+                guard.cached_nvidia_devinst = devinst_opt;
+                guard.last_pnp_check = Some((Instant::now(), st));
+            }
+            if let Some((nvml_opt, missing_dll)) = fresh_nvml {
+                if missing_dll {
+                    guard.nvml_attempts = 5;
+                } else if let Some(nvml) = nvml_opt {
+                    guard.nvml = Some(nvml);
                 }
-                guard.first_sample_done = true;
             }
 
             guard.sys.refresh_cpu_all();
@@ -820,24 +962,9 @@ impl WindowsTelemetryBackend {
             let ram_used_gb = Some(guard.sys.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0));
 
             let cpu_power_w = guard.emi.as_mut().and_then(|e| e.sample_cpu_power_w());
-
-            if guard.pawnio.is_none()
-                && should_retry_init(
-                    guard.pawnio_attempts,
-                    3,
-                    guard.pawnio_last_attempt,
-                    Duration::from_secs(30),
-                )
-            {
-                guard.pawnio_attempts = guard.pawnio_attempts.saturating_add(1);
-                guard.pawnio_last_attempt = Some(Instant::now());
-                if crate::pawnio::has_intel_msr_module() {
-                    guard.pawnio = PawnIoCpuTempReader::open();
-                }
-            }
             let cpu_temp_c = guard.pawnio.as_mut().and_then(|p| p.read_package_temp_c());
 
-            let pnp_state = query_nvidia_pnp_power_state();
+            let pnp_state = fresh_pnp_state;
             let gpu_out = match pnp_state {
                 GpuPowerState::SleepingD3 => guard.gpu_smoother.on_sleeping(),
                 _ if !allow_nvml => guard.gpu_smoother.on_nvml_paused(false),
@@ -853,42 +980,6 @@ impl WindowsTelemetryBackend {
                     {
                         guard.gpu_smoother.current_cached_awake()
                     } else {
-                        if guard.nvml.is_none()
-                            && should_retry_init(
-                                guard.nvml_attempts,
-                                5,
-                                guard.nvml_last_attempt,
-                                Duration::from_secs(30),
-                            )
-                        {
-                            guard.nvml_attempts = guard.nvml_attempts.saturating_add(1);
-                            guard.nvml_last_attempt = Some(Instant::now());
-                            let nvml_path = crate::paths::system_tool("nvml.dll");
-                            if !nvml_path.is_file() {
-                                tracing::debug!(
-                                    path = %nvml_path.display(),
-                                    "System32 nvml.dll not present; disabling NVML telemetry"
-                                );
-                                guard.nvml_attempts = 5;
-                            } else {
-                                match Nvml::builder().lib_path(nvml_path.as_os_str()).init() {
-                                    Ok(nvml) => {
-                                        tracing::info!(
-                                            path = %nvml_path.display(),
-                                            "Initialized NVIDIA NVML telemetry"
-                                        );
-                                        guard.nvml = Some(nvml);
-                                    }
-                                    Err(err) => {
-                                        tracing::debug!(
-                                            attempt = guard.nvml_attempts,
-                                            "NVML initialization skipped/unavailable: {err}"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-
                         if guard.nvml.is_none() {
                             guard.gpu_smoother.on_nvml_paused(false)
                         } else {

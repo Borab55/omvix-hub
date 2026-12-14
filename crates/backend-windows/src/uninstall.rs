@@ -1,7 +1,9 @@
 use crate::autostart;
 use crate::battery_service;
 use crate::paths;
-use crate::security_fs::{is_reparse_point, remove_dir_tree_no_reparse, schedule_delete_on_reboot};
+use crate::security_fs::{
+    has_reparse_ancestor, is_reparse_point, remove_dir_tree_no_reparse, schedule_delete_on_reboot,
+};
 use crate::system_info::is_process_elevated;
 use omvix_core::{OmvixError, Result};
 use std::ffi::OsStr;
@@ -61,6 +63,13 @@ pub fn purge_user_data_dirs(dirs: &[PathBuf]) -> (bool, Vec<String>) {
             ));
             continue;
         }
+        if has_reparse_ancestor(dir) {
+            warnings.push(format!(
+                "Refusing to delete user data directory with reparse ancestor: {}",
+                dir.display()
+            ));
+            continue;
+        }
         if !dir.exists() && !is_reparse_point(dir) {
             continue;
         }
@@ -69,14 +78,7 @@ pub fn purge_user_data_dirs(dirs: &[PathBuf]) -> (bool, Vec<String>) {
                 removed_any = true;
             }
             Err(err) => {
-                if schedule_delete_on_reboot(dir) {
-                    warnings.push(format!(
-                        "Scheduled {} for removal on reboot ({err})",
-                        dir.display()
-                    ));
-                } else {
-                    warnings.push(format!("Failed removing {}: {err}", dir.display()));
-                }
+                warnings.push(format!("Failed removing {}: {err}", dir.display()));
             }
         }
     }
@@ -128,6 +130,14 @@ pub fn run_uninstall_cleanup(opts: UninstallCleanupOptions) -> Result<UninstallC
         }
     }
 
+    let staging_dir = paths::install_dir().join(".update_staging");
+    if (staging_dir.exists() || is_reparse_point(&staging_dir))
+        && remove_dir_tree_no_reparse(&staging_dir).is_err()
+        && schedule_delete_on_reboot(&staging_dir)
+    {
+        report.deferred_reboot = true;
+    }
+
     autostart::remove_autostart_entries_only();
     report.autostart_removed = true;
 
@@ -152,18 +162,15 @@ pub fn run_uninstall_cleanup(opts: UninstallCleanupOptions) -> Result<UninstallC
     }
 
     if opts.purge_user_data {
+        let roaming = paths::roaming_app_data_dir();
+        let local = paths::local_app_data_dir();
         let user_dirs = resolve_user_data_dirs_from(
-            std::env::var_os("APPDATA").as_deref(),
-            std::env::var_os("LOCALAPPDATA").as_deref(),
+            roaming.as_deref().map(std::path::Path::as_os_str),
+            local.as_deref().map(std::path::Path::as_os_str),
         );
         let (removed, warnings) = purge_user_data_dirs(&user_dirs);
         report.user_data_removed = removed;
-        for w in warnings {
-            if w.contains("on reboot") {
-                report.deferred_reboot = true;
-            }
-            report.warnings.push(w);
-        }
+        report.warnings.extend(warnings);
     }
 
     Ok(report)

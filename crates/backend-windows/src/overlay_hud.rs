@@ -1,5 +1,7 @@
 use crate::notifications::rgb_to_colorref;
 use omvix_core::{CustomThemeConfig, FpsSource, OverlayConfig, OverlayLayout, OverlayPosition};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use windows::core::{HSTRING, PCWSTR};
@@ -10,9 +12,9 @@ use windows::Win32::Graphics::Gdi::{
     FrameRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, Polyline,
     SelectObject, SetBkMode, SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE,
-    FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-    TRANSPARENT as GDI_TRANSPARENT,
+    FW_BOLD, FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+    SRCCOPY, TRANSPARENT as GDI_TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
@@ -172,13 +174,13 @@ pub fn build_sparkline_points(
         .collect()
 }
 
-type HudSparklineSpec = (Vec<f32>, Option<f32>, Option<f32>, [u8; 3]);
+type HudSparklineSpec<'a> = (&'a [f32], Option<f32>, Option<f32>, [u8; 3]);
 
-struct HudRow {
-    label: String,
+struct HudRow<'a> {
+    label: &'static str,
     value: String,
     value_rgb: [u8; 3],
-    series: Option<HudSparklineSpec>,
+    series: Option<HudSparklineSpec<'a>>,
 }
 
 fn temp_rgb(temp: Option<f32>, theme: &OverlayThemeColors) -> [u8; 3] {
@@ -189,10 +191,60 @@ fn temp_rgb(temp: Option<f32>, theme: &OverlayThemeColors) -> [u8; 3] {
     }
 }
 
-fn build_hud_rows(data: &OverlayFrameData) -> Vec<HudRow> {
+fn write_sparkline_points(
+    values: &[f32],
+    rect: (i32, i32, i32, i32),
+    fixed_min: Option<f32>,
+    fixed_max: Option<f32>,
+    out: &mut Vec<POINT>,
+) {
+    out.clear();
+    let (left, top, right, bottom) = rect;
+    let w = (right - left).max(1);
+    let h = (bottom - top).max(1);
+    if values.len() < 2 {
+        return;
+    }
+
+    let mut min_v = fixed_min.unwrap_or(f32::INFINITY);
+    let mut max_v = fixed_max.unwrap_or(f32::NEG_INFINITY);
+    if fixed_min.is_none() || fixed_max.is_none() {
+        for &v in values {
+            if v.is_finite() {
+                if fixed_min.is_none() {
+                    min_v = min_v.min(v);
+                }
+                if fixed_max.is_none() {
+                    max_v = max_v.max(v);
+                }
+            }
+        }
+    }
+    if !min_v.is_finite() || !max_v.is_finite() {
+        return;
+    }
+    if (max_v - min_v).abs() < 0.001 {
+        max_v = min_v + 1.0;
+    }
+
+    let n = values.len();
+    out.reserve(n);
+    for (idx, &v) in values.iter().enumerate() {
+        if !v.is_finite() {
+            continue;
+        }
+        let frac_x = idx as f32 / (n - 1) as f32;
+        let norm_y = ((v - min_v) / (max_v - min_v)).clamp(0.0, 1.0);
+        let px = left + (frac_x * w as f32).round() as i32;
+        let py = bottom - (norm_y * h as f32).round() as i32;
+        out.push(POINT { x: px, y: py });
+    }
+}
+
+fn build_hud_rows<'a>(data: &'a OverlayFrameData) -> Vec<HudRow<'a>> {
     let c = &data.config;
     let th = &data.theme;
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(7);
 
     if c.show_fps || c.graph_fps {
         let val = match (data.fps, data.fps_source) {
@@ -202,12 +254,12 @@ fn build_hud_rows(data: &OverlayFrameData) -> Vec<HudRow> {
             (None, _) => "— FPS".to_string(),
         };
         rows.push(HudRow {
-            label: "FPS".to_string(),
+            label: "FPS",
             value: val,
             value_rgb: if data.fps.is_some() { th.ok } else { th.muted },
             series: c
                 .graph_fps
-                .then(|| (data.fps_series.clone(), Some(0.0), None, th.ok)),
+                .then_some((data.fps_series.as_slice(), Some(0.0), None, th.ok)),
         });
     }
 
@@ -218,12 +270,15 @@ fn build_hud_rows(data: &OverlayFrameData) -> Vec<HudRow> {
             _ => "— ms".to_string(),
         };
         rows.push(HudRow {
-            label: "FRAME".to_string(),
+            label: "FRAME",
             value: val,
             value_rgb: th.text,
-            series: c
-                .graph_frametime
-                .then(|| (data.frametime_series.clone(), Some(0.0), None, th.accent)),
+            series: c.graph_frametime.then_some((
+                data.frametime_series.as_slice(),
+                Some(0.0),
+                None,
+                th.accent,
+            )),
         });
     }
 
@@ -233,7 +288,7 @@ fn build_hud_rows(data: &OverlayFrameData) -> Vec<HudRow> {
         || c.graph_cpu_temp
         || c.graph_cpu_usage
     {
-        let mut parts = Vec::new();
+        let mut parts = Vec::with_capacity(3);
         if c.show_cpu_temp {
             parts.push(
                 data.cpu_temp_c
@@ -264,14 +319,14 @@ fn build_hud_rows(data: &OverlayFrameData) -> Vec<HudRow> {
         }
         let series = if c.graph_cpu_temp {
             Some((
-                data.cpu_temp_series.clone(),
+                data.cpu_temp_series.as_slice(),
                 Some(30.0),
                 Some(105.0),
                 temp_rgb(data.cpu_temp_c, th),
             ))
         } else if c.graph_cpu_usage {
             Some((
-                data.cpu_usage_series.clone(),
+                data.cpu_usage_series.as_slice(),
                 Some(0.0),
                 Some(100.0),
                 th.accent,
@@ -280,7 +335,7 @@ fn build_hud_rows(data: &OverlayFrameData) -> Vec<HudRow> {
             None
         };
         rows.push(HudRow {
-            label: "CPU".to_string(),
+            label: "CPU",
             value: parts.join(" · "),
             value_rgb: temp_rgb(data.cpu_temp_c, th),
             series,
@@ -296,7 +351,7 @@ fn build_hud_rows(data: &OverlayFrameData) -> Vec<HudRow> {
         let val_str = if data.gpu_sleeping {
             "Sleep".to_string()
         } else {
-            let mut parts = Vec::new();
+            let mut parts = Vec::with_capacity(3);
             if c.show_gpu_temp {
                 parts.push(
                     data.gpu_temp_c
@@ -329,14 +384,14 @@ fn build_hud_rows(data: &OverlayFrameData) -> Vec<HudRow> {
         };
         let series = if c.graph_gpu_temp {
             Some((
-                data.gpu_temp_series.clone(),
+                data.gpu_temp_series.as_slice(),
                 Some(30.0),
                 Some(95.0),
                 temp_rgb(data.gpu_temp_c, th),
             ))
         } else if c.graph_gpu_usage {
             Some((
-                data.gpu_usage_series.clone(),
+                data.gpu_usage_series.as_slice(),
                 Some(0.0),
                 Some(100.0),
                 th.accent,
@@ -345,7 +400,7 @@ fn build_hud_rows(data: &OverlayFrameData) -> Vec<HudRow> {
             None
         };
         rows.push(HudRow {
-            label: "GPU".to_string(),
+            label: "GPU",
             value: val_str,
             value_rgb: if data.gpu_sleeping {
                 th.muted
@@ -362,17 +417,15 @@ fn build_hud_rows(data: &OverlayFrameData) -> Vec<HudRow> {
             _ => "— GB".to_string(),
         };
         rows.push(HudRow {
-            label: "RAM".to_string(),
+            label: "RAM",
             value: val,
             value_rgb: th.text,
-            series: c.graph_ram.then(|| {
-                (
-                    data.ram_series.clone(),
-                    Some(0.0),
-                    data.ram_total_gb,
-                    th.accent,
-                )
-            }),
+            series: c.graph_ram.then_some((
+                data.ram_series.as_slice(),
+                Some(0.0),
+                data.ram_total_gb,
+                th.accent,
+            )),
         });
     }
 
@@ -380,15 +433,19 @@ fn build_hud_rows(data: &OverlayFrameData) -> Vec<HudRow> {
         let val = if data.fan_rpms.is_empty() {
             "— RPM".to_string()
         } else {
-            data.fan_rpms
-                .iter()
-                .map(|r| format!("{r}"))
-                .collect::<Vec<_>>()
-                .join("/")
-                + " RPM"
+            use std::fmt::Write;
+            let mut s = String::with_capacity(16);
+            for (idx, r) in data.fan_rpms.iter().enumerate() {
+                if idx > 0 {
+                    s.push('/');
+                }
+                let _ = write!(s, "{r}");
+            }
+            s.push_str(" RPM");
+            s
         };
         rows.push(HudRow {
-            label: "FAN".to_string(),
+            label: "FAN",
             value: val,
             value_rgb: th.text,
             series: None,
@@ -397,7 +454,7 @@ fn build_hud_rows(data: &OverlayFrameData) -> Vec<HudRow> {
 
     if c.show_perf_mode {
         rows.push(HudRow {
-            label: "MODE".to_string(),
+            label: "MODE",
             value: format!("{} · {}", data.perf_mode_label, data.fan_mode_label),
             value_rgb: th.accent,
             series: None,
@@ -406,7 +463,7 @@ fn build_hud_rows(data: &OverlayFrameData) -> Vec<HudRow> {
 
     if rows.is_empty() {
         rows.push(HudRow {
-            label: "OMVIX".to_string(),
+            label: "OMVIX",
             value: "HUD Ready".to_string(),
             value_rgb: th.accent,
             series: None,
@@ -420,11 +477,11 @@ fn scaled(px: i32, scale_pct: u8) -> i32 {
     ((px as f32 * (scale_pct.clamp(80, 150) as f32 / 100.0)).round() as i32).max(1)
 }
 
-fn measure_hud_size(rows: &[HudRow], config: &OverlayConfig) -> (i32, i32) {
+fn measure_hud_size(rows: &[HudRow<'_>], config: &OverlayConfig) -> (i32, i32) {
     let s = config.scale_pct;
     match config.layout {
         OverlayLayout::CompactVertical => {
-            let has_wide_val = rows.iter().any(|r| r.value.len() > 14);
+            let has_wide_val = rows.iter().any(|r| r.value.chars().count() > 14);
             let w = scaled(if has_wide_val { 244 } else { 216 }, s);
             let pad_y = scaled(8, s);
             let row_h = scaled(20, s);
@@ -449,7 +506,7 @@ fn measure_hud_size(rows: &[HudRow], config: &OverlayConfig) -> (i32, i32) {
             let mut total_w = pad_x * 2;
             let mut any_graph = false;
             for (idx, r) in rows.iter().enumerate() {
-                let text_chars = (r.label.len() + r.value.len() + 2) as i32;
+                let text_chars = (r.label.chars().count() + r.value.chars().count() + 2) as i32;
                 let mut chip_w = scaled(text_chars * 8 + 10, s).max(scaled(74, s));
                 if r.series.is_some() {
                     any_graph = true;
@@ -492,26 +549,215 @@ fn active_monitor_work_rect() -> (i32, i32, i32, i32) {
 }
 
 struct HudSharedState {
-    data: Option<OverlayFrameData>,
+    data: Option<Arc<OverlayFrameData>>,
     hwnd_raw: isize,
     last_geometry: Option<(i32, i32, i32, i32, u8)>,
 }
 
-struct WindowUserData {
-    shared: Arc<Mutex<HudSharedState>>,
+struct HudGdiCache {
+    mem_dc: HDC,
+    mem_bmp: HBITMAP,
+    bmp_size: (i32, i32),
+    theme_key: Option<(OverlayThemeColors, u8)>,
+    bg_brush: HBRUSH,
+    border_brush: HBRUSH,
+    well_brush: HBRUSH,
+    accent_brush: HBRUSH,
+    label_font: HFONT,
+    val_font: HFONT,
+    pens: HashMap<u32, HPEN>,
+    utf16_scratch: Vec<u16>,
+    pts_scratch: Vec<POINT>,
 }
 
-fn draw_hud(hdc: HDC, client_w: i32, client_h: i32, data: &OverlayFrameData) {
+impl Default for HudGdiCache {
+    fn default() -> Self {
+        Self {
+            mem_dc: HDC::default(),
+            mem_bmp: HBITMAP::default(),
+            bmp_size: (0, 0),
+            theme_key: None,
+            bg_brush: HBRUSH::default(),
+            border_brush: HBRUSH::default(),
+            well_brush: HBRUSH::default(),
+            accent_brush: HBRUSH::default(),
+            label_font: HFONT::default(),
+            val_font: HFONT::default(),
+            pens: HashMap::new(),
+            utf16_scratch: Vec::with_capacity(64),
+            pts_scratch: Vec::with_capacity(64),
+        }
+    }
+}
+
+impl HudGdiCache {
+    fn release_theme_resources(&mut self) {
+        unsafe {
+            for h in [
+                self.bg_brush.0,
+                self.border_brush.0,
+                self.well_brush.0,
+                self.accent_brush.0,
+                self.label_font.0,
+                self.val_font.0,
+            ] {
+                if !h.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(h));
+                }
+            }
+            for (_, pen) in self.pens.drain() {
+                if !pen.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(pen.0));
+                }
+            }
+        }
+        self.bg_brush = HBRUSH::default();
+        self.border_brush = HBRUSH::default();
+        self.well_brush = HBRUSH::default();
+        self.accent_brush = HBRUSH::default();
+        self.label_font = HFONT::default();
+        self.val_font = HFONT::default();
+        self.theme_key = None;
+    }
+
+    fn ensure_backbuffer(&mut self, hdc: HDC, cw: i32, ch: i32) -> Option<(HDC, HBITMAP)> {
+        if self.mem_dc.is_invalid() {
+            let dc = unsafe { CreateCompatibleDC(hdc) };
+            if dc.is_invalid() {
+                return None;
+            }
+            self.mem_dc = dc;
+        }
+        if self.mem_bmp.is_invalid() || self.bmp_size != (cw, ch) {
+            if !self.mem_bmp.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
+                }
+                self.mem_bmp = HBITMAP::default();
+            }
+            let bmp = unsafe { CreateCompatibleBitmap(hdc, cw, ch) };
+            if bmp.is_invalid() {
+                self.bmp_size = (0, 0);
+                return None;
+            }
+            self.mem_bmp = bmp;
+            self.bmp_size = (cw, ch);
+        }
+        Some((self.mem_dc, self.mem_bmp))
+    }
+
+    fn ensure_theme_resources(&mut self, th: &OverlayThemeColors, scale_pct: u8) {
+        let desired = (*th, scale_pct);
+        if self.theme_key == Some(desired) {
+            return;
+        }
+        self.release_theme_resources();
+        let face = HSTRING::from("Segoe UI");
+        unsafe {
+            self.bg_brush = CreateSolidBrush(COLORREF(rgb_to_colorref(th.bg)));
+            self.border_brush = CreateSolidBrush(COLORREF(rgb_to_colorref(th.border)));
+            self.well_brush = CreateSolidBrush(COLORREF(rgb_to_colorref(th.well)));
+            self.accent_brush = CreateSolidBrush(COLORREF(rgb_to_colorref(th.accent)));
+            self.label_font = CreateFontW(
+                -scaled(12, scale_pct),
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                CLEARTYPE_QUALITY.0 as u32,
+                DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32,
+                PCWSTR(face.as_ptr()),
+            );
+            self.val_font = CreateFontW(
+                -scaled(13, scale_pct),
+                0,
+                0,
+                0,
+                FW_BOLD.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                CLEARTYPE_QUALITY.0 as u32,
+                DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32,
+                PCWSTR(face.as_ptr()),
+            );
+        }
+        self.theme_key = Some(desired);
+    }
+
+    fn pen_for_rgb(&mut self, rgb: [u8; 3]) -> HPEN {
+        let colorref = rgb_to_colorref(rgb);
+        *self
+            .pens
+            .entry(colorref)
+            .or_insert_with(|| unsafe { CreatePen(PS_SOLID, 1, COLORREF(colorref)) })
+    }
+
+    fn draw_text(
+        &mut self,
+        hdc: HDC,
+        text: &str,
+        rect: &mut RECT,
+        flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+    ) {
+        self.utf16_scratch.clear();
+        self.utf16_scratch.extend(text.encode_utf16());
+        unsafe {
+            let _ = DrawTextW(hdc, &mut self.utf16_scratch, rect, flags);
+        }
+    }
+}
+
+impl Drop for HudGdiCache {
+    fn drop(&mut self) {
+        self.release_theme_resources();
+        unsafe {
+            if !self.mem_bmp.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
+                self.mem_bmp = HBITMAP::default();
+            }
+            if !self.mem_dc.is_invalid() {
+                let _ = DeleteDC(self.mem_dc);
+                self.mem_dc = HDC::default();
+            }
+        }
+    }
+}
+
+struct WindowUserData {
+    shared: Arc<Mutex<HudSharedState>>,
+    gdi: RefCell<HudGdiCache>,
+}
+
+fn draw_hud(
+    hdc: HDC,
+    client_w: i32,
+    client_h: i32,
+    data: &OverlayFrameData,
+    gdi: &mut HudGdiCache,
+) {
     let rows = build_hud_rows(data);
     let th = &data.theme;
     let s = data.config.scale_pct;
 
-    unsafe {
-        let bg_brush = CreateSolidBrush(COLORREF(rgb_to_colorref(th.bg)));
-        let border_brush = CreateSolidBrush(COLORREF(rgb_to_colorref(th.border)));
-        let well_brush = CreateSolidBrush(COLORREF(rgb_to_colorref(th.well)));
-        let accent_brush = CreateSolidBrush(COLORREF(rgb_to_colorref(th.accent)));
+    gdi.ensure_theme_resources(th, s);
+    let bg_brush = gdi.bg_brush;
+    let border_brush = gdi.border_brush;
+    let well_brush = gdi.well_brush;
+    let accent_brush = gdi.accent_brush;
+    let label_font = gdi.label_font;
+    let val_font = gdi.val_font;
 
+    unsafe {
         let full = RECT {
             left: 0,
             top: 0,
@@ -529,40 +775,6 @@ fn draw_hud(hdc: HDC, client_w: i32, client_h: i32, data: &OverlayFrameData) {
             bottom: client_h - 1,
         };
         FillRect(hdc, &stripe, accent_brush);
-
-        let face = HSTRING::from("Segoe UI");
-        let label_font = CreateFontW(
-            -scaled(12, s),
-            0,
-            0,
-            0,
-            FW_SEMIBOLD.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32,
-            PCWSTR(face.as_ptr()),
-        );
-        let val_font = CreateFontW(
-            -scaled(13, s),
-            0,
-            0,
-            0,
-            FW_BOLD.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32,
-            PCWSTR(face.as_ptr()),
-        );
         let _ = SetBkMode(hdc, GDI_TRANSPARENT);
 
         match data.config.layout {
@@ -582,10 +794,9 @@ fn draw_hud(hdc: HDC, client_w: i32, client_h: i32, data: &OverlayFrameData) {
                         right: pad_x + scaled(56, s),
                         bottom: y + row_h,
                     };
-                    let mut lbl_u16: Vec<u16> = row.label.encode_utf16().collect();
-                    let _ = DrawTextW(
+                    gdi.draw_text(
                         hdc,
-                        &mut lbl_u16,
+                        row.label,
                         &mut lbl_rect,
                         DT_LEFT | DT_SINGLELINE | DT_VCENTER,
                     );
@@ -598,17 +809,16 @@ fn draw_hud(hdc: HDC, client_w: i32, client_h: i32, data: &OverlayFrameData) {
                         right: client_w - pad_x,
                         bottom: y + row_h,
                     };
-                    let mut val_u16: Vec<u16> = row.value.encode_utf16().collect();
-                    let _ = DrawTextW(
+                    gdi.draw_text(
                         hdc,
-                        &mut val_u16,
+                        &row.value,
                         &mut val_rect,
                         DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
                     );
                     SelectObject(hdc, old_f);
                     y += row_h;
 
-                    if let Some((ref series, fmin, fmax, line_rgb)) = row.series {
+                    if let Some((series, fmin, fmax, line_rgb)) = row.series {
                         y += scaled(2, s);
                         let plot_rect = RECT {
                             left: pad_x,
@@ -619,7 +829,7 @@ fn draw_hud(hdc: HDC, client_w: i32, client_h: i32, data: &OverlayFrameData) {
                         FillRect(hdc, &plot_rect, well_brush);
                         FrameRect(hdc, &plot_rect, border_brush);
 
-                        let pts = build_sparkline_points(
+                        write_sparkline_points(
                             series,
                             (
                                 plot_rect.left + 2,
@@ -629,13 +839,13 @@ fn draw_hud(hdc: HDC, client_w: i32, client_h: i32, data: &OverlayFrameData) {
                             ),
                             fmin,
                             fmax,
+                            &mut gdi.pts_scratch,
                         );
-                        if pts.len() >= 2 {
-                            let pen = CreatePen(PS_SOLID, 1, COLORREF(rgb_to_colorref(line_rgb)));
+                        if gdi.pts_scratch.len() >= 2 {
+                            let pen = gdi.pen_for_rgb(line_rgb);
                             let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-                            let _ = Polyline(hdc, &pts);
+                            let _ = Polyline(hdc, &gdi.pts_scratch);
                             SelectObject(hdc, old_pen);
-                            let _ = DeleteObject(pen);
                         }
                         y += graph_h;
                     }
@@ -651,17 +861,16 @@ fn draw_hud(hdc: HDC, client_w: i32, client_h: i32, data: &OverlayFrameData) {
                 for row in &rows {
                     let old_f = SelectObject(hdc, HGDIOBJ(label_font.0));
                     SetTextColor(hdc, COLORREF(rgb_to_colorref(th.muted)));
-                    let lbl_w = scaled((row.label.len() as i32 * 7).max(28), s);
+                    let lbl_w = scaled((row.label.chars().count() as i32 * 7).max(28), s);
                     let mut lbl_rect = RECT {
                         left: x,
                         top: top_y,
                         right: x + lbl_w,
                         bottom: bot_y,
                     };
-                    let mut lbl_u16: Vec<u16> = row.label.encode_utf16().collect();
-                    let _ = DrawTextW(
+                    gdi.draw_text(
                         hdc,
-                        &mut lbl_u16,
+                        row.label,
                         &mut lbl_rect,
                         DT_LEFT | DT_SINGLELINE | DT_VCENTER,
                     );
@@ -669,24 +878,23 @@ fn draw_hud(hdc: HDC, client_w: i32, client_h: i32, data: &OverlayFrameData) {
 
                     SelectObject(hdc, HGDIOBJ(val_font.0));
                     SetTextColor(hdc, COLORREF(rgb_to_colorref(row.value_rgb)));
-                    let val_w = scaled((row.value.len() as i32 * 8).max(42), s);
+                    let val_w = scaled((row.value.chars().count() as i32 * 8).max(42), s);
                     let mut val_rect = RECT {
                         left: x,
                         top: top_y,
                         right: x + val_w,
                         bottom: bot_y,
                     };
-                    let mut val_u16: Vec<u16> = row.value.encode_utf16().collect();
-                    let _ = DrawTextW(
+                    gdi.draw_text(
                         hdc,
-                        &mut val_u16,
+                        &row.value,
                         &mut val_rect,
                         DT_LEFT | DT_SINGLELINE | DT_VCENTER,
                     );
                     SelectObject(hdc, old_f);
                     x += val_w + scaled(4, s);
 
-                    if let Some((ref series, fmin, fmax, line_rgb)) = row.series {
+                    if let Some((series, fmin, fmax, line_rgb)) = row.series {
                         let gw = scaled(46, s);
                         let plot_rect = RECT {
                             left: x,
@@ -696,7 +904,7 @@ fn draw_hud(hdc: HDC, client_w: i32, client_h: i32, data: &OverlayFrameData) {
                         };
                         FillRect(hdc, &plot_rect, well_brush);
                         FrameRect(hdc, &plot_rect, border_brush);
-                        let pts = build_sparkline_points(
+                        write_sparkline_points(
                             series,
                             (
                                 plot_rect.left + 2,
@@ -706,13 +914,13 @@ fn draw_hud(hdc: HDC, client_w: i32, client_h: i32, data: &OverlayFrameData) {
                             ),
                             fmin,
                             fmax,
+                            &mut gdi.pts_scratch,
                         );
-                        if pts.len() >= 2 {
-                            let pen = CreatePen(PS_SOLID, 1, COLORREF(rgb_to_colorref(line_rgb)));
+                        if gdi.pts_scratch.len() >= 2 {
+                            let pen = gdi.pen_for_rgb(line_rgb);
                             let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-                            let _ = Polyline(hdc, &pts);
+                            let _ = Polyline(hdc, &gdi.pts_scratch);
                             SelectObject(hdc, old_pen);
-                            let _ = DeleteObject(pen);
                         }
                         x += gw + scaled(4, s);
                     }
@@ -720,24 +928,19 @@ fn draw_hud(hdc: HDC, client_w: i32, client_h: i32, data: &OverlayFrameData) {
                 }
             }
         }
-
-        let _ = DeleteObject(HGDIOBJ(label_font.0));
-        let _ = DeleteObject(HGDIOBJ(val_font.0));
-        let _ = DeleteObject(HGDIOBJ(bg_brush.0));
-        let _ = DeleteObject(HGDIOBJ(border_brush.0));
-        let _ = DeleteObject(HGDIOBJ(well_brush.0));
-        let _ = DeleteObject(HGDIOBJ(accent_brush.0));
-        let _ = HFONT::default();
-        let _ = FW_NORMAL;
     }
 }
 
-fn sync_window_geometry_and_alpha(hwnd: HWND, shared: &Arc<Mutex<HudSharedState>>) {
+fn sync_window_geometry_and_alpha(
+    hwnd: HWND,
+    shared: &Arc<Mutex<HudSharedState>>,
+    force_invalidate: bool,
+) {
     let snapshot = {
         let Ok(guard) = shared.lock() else {
             return;
         };
-        guard.data.clone()
+        guard.data.as_ref().map(Arc::clone)
     };
     let Some(data) = snapshot else {
         return;
@@ -758,7 +961,8 @@ fn sync_window_geometry_and_alpha(hwnd: HWND, shared: &Arc<Mutex<HudSharedState>
     let next_geom = (x, y, w, h, alpha);
 
     let prev_geom = shared.lock().ok().and_then(|g| g.last_geometry);
-    if prev_geom != Some(next_geom) {
+    let geom_changed = prev_geom != Some(next_geom);
+    if geom_changed {
         if let Ok(mut g) = shared.lock() {
             g.last_geometry = Some(next_geom);
         }
@@ -774,13 +978,15 @@ fn sync_window_geometry_and_alpha(hwnd: HWND, shared: &Arc<Mutex<HudSharedState>
             );
             let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, 14, 14);
             if !rgn.is_invalid() && SetWindowRgn(hwnd, rgn, true) == 0 {
-                let _ = DeleteObject(rgn);
+                let _ = DeleteObject(HGDIOBJ(rgn.0));
             }
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
         }
     }
-    unsafe {
-        let _ = InvalidateRect(hwnd, None, false);
+    if force_invalidate || geom_changed {
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
     }
 }
 
@@ -790,14 +996,14 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
         WM_APP_SYNC_HUD => {
             let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
                 hwnd,
                 windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
             ) as *const WindowUserData;
             if !ptr.is_null() {
-                sync_window_geometry_and_alpha(hwnd, &(*ptr).shared);
+                sync_window_geometry_and_alpha(hwnd, &(*ptr).shared, true);
             }
             LRESULT(0)
         }
@@ -808,7 +1014,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
                 ) as *const WindowUserData;
                 if !ptr.is_null() {
-                    sync_window_geometry_and_alpha(hwnd, &(*ptr).shared);
+                    sync_window_geometry_and_alpha(hwnd, &(*ptr).shared, false);
                 }
             }
             LRESULT(0)
@@ -827,33 +1033,28 @@ unsafe extern "system" fn overlay_wnd_proc(
                     windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
                 ) as *const WindowUserData;
                 let data_opt = if !ptr.is_null() {
-                    (*ptr).shared.lock().ok().and_then(|g| g.data.clone())
+                    (*ptr)
+                        .shared
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.data.as_ref().map(Arc::clone))
                 } else {
                     None
                 };
-                if let Some(data) = data_opt {
+                if let (Some(data), Some(user_data)) = (data_opt, unsafe { ptr.as_ref() }) {
                     let mut rc = RECT::default();
                     let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
                     let cw = (rc.right - rc.left).max(1);
                     let ch = (rc.bottom - rc.top).max(1);
 
-                    let mem_dc = CreateCompatibleDC(hdc);
-                    let mem_bmp = CreateCompatibleBitmap(hdc, cw, ch);
-                    if !mem_dc.is_invalid() && !mem_bmp.is_invalid() {
+                    let mut gdi = user_data.gdi.borrow_mut();
+                    if let Some((mem_dc, mem_bmp)) = gdi.ensure_backbuffer(hdc, cw, ch) {
                         let old_bmp = SelectObject(mem_dc, HGDIOBJ(mem_bmp.0));
-                        draw_hud(mem_dc, cw, ch, &data);
+                        draw_hud(mem_dc, cw, ch, &data, &mut gdi);
                         let _ = BitBlt(hdc, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY);
                         SelectObject(mem_dc, old_bmp);
-                        let _ = DeleteObject(mem_bmp);
-                        let _ = DeleteDC(mem_dc);
                     } else {
-                        if !mem_bmp.is_invalid() {
-                            let _ = DeleteObject(mem_bmp);
-                        }
-                        if !mem_dc.is_invalid() {
-                            let _ = DeleteDC(mem_dc);
-                        }
-                        draw_hud(hdc, cw, ch, &data);
+                        draw_hud(hdc, cw, ch, &data, &mut gdi);
                     }
                 }
                 let _ = EndPaint(hwnd, &ps);
@@ -880,7 +1081,8 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
+    }))
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
 }
 
 /// Manages the lifecycle of the native Win32 click-through on-screen HUD window.
@@ -918,8 +1120,14 @@ impl OverlayHudController {
             return;
         }
 
+        if self.join.as_ref().is_some_and(|j| j.is_finished()) {
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+
         let hwnd_raw = if let Ok(mut g) = self.shared.lock() {
-            g.data = Some(data);
+            g.data = Some(Arc::new(data));
             g.hwnd_raw
         } else {
             return;
@@ -973,7 +1181,10 @@ impl OverlayHudController {
                     }
                 });
 
-                let initial = shared.lock().ok().and_then(|g| g.data.clone());
+                let initial = shared
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.data.as_ref().map(Arc::clone));
                 let Some(init_data) = initial else {
                     return;
                 };
@@ -1015,6 +1226,7 @@ impl OverlayHudController {
 
                 let user_data = Box::new(WindowUserData {
                     shared: Arc::clone(&shared),
+                    gdi: RefCell::new(HudGdiCache::default()),
                 });
                 let user_ptr = Box::into_raw(user_data);
 

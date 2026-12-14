@@ -323,7 +323,7 @@ fn read_verified_module_with_sha(path: &Path, expected_sha256: &str) -> Option<V
         return None;
     }
 
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)
@@ -353,7 +353,9 @@ fn read_verified_module_with_sha(path: &Path, expected_sha256: &str) -> Option<V
     }
 
     let mut bytes = Vec::with_capacity(size as usize);
-    file.read_to_end(&mut bytes).ok()?;
+    file.take((MAX_MODULE_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.is_empty() || bytes.len() > MAX_MODULE_BYTES {
         return None;
     }

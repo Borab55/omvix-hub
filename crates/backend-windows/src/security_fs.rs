@@ -16,8 +16,8 @@ use windows::Win32::Security::{
     AdjustTokenPrivileges, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
     LookupPrivilegeValueW, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
     OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME,
-    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    SECURITY_ATTRIBUTES, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME,
+    SE_TAKE_OWNERSHIP_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, DeleteFileW, GetFileAttributesW, GetFileInformationByHandle,
@@ -63,6 +63,21 @@ pub fn is_reparse_point(path: &Path) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
 }
 
+/// Returns `true` if `path` itself OR any existing ancestor component is a symlink / reparse point.
+pub fn has_reparse_ancestor(path: &Path) -> bool {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        if is_reparse_point(p) {
+            return true;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
 fn enable_privilege(token: HANDLE, name: PCWSTR) {
     let mut luid = Default::default();
     if unsafe { LookupPrivilegeValueW(PCWSTR::null(), name, &mut luid) }.is_err() {
@@ -94,6 +109,7 @@ fn enable_ownership_privileges() {
     let _guard = HandleGuard(token);
     enable_privilege(token, SE_TAKE_OWNERSHIP_NAME);
     enable_privilege(token, SE_RESTORE_NAME);
+    enable_privilege(token, SE_BACKUP_NAME);
 }
 
 fn parse_program_data_sd() -> Result<(LocalFreeSdGuard, PSID, *const ACL)> {
@@ -317,9 +333,37 @@ pub fn ensure_secure_program_data_dir(dir: &Path) -> Result<()> {
                 path = %child.display(),
                 "Removing untrusted reparse point or unexpected directory inside ProgramData folder"
             );
-            let _ = remove_single_reparse_or_file(&child, child_attrs);
+            if (child_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                remove_single_reparse_or_file(&child, child_attrs).map_err(|e| {
+                    OmvixError::PermissionDenied(format!(
+                        "Failed removing untrusted reparse point {}: {e}",
+                        child.display()
+                    ))
+                })?;
+            } else {
+                remove_dir_tree_no_reparse(&child).map_err(|e| {
+                    OmvixError::PermissionDenied(format!(
+                        "Failed removing unexpected directory {}: {e}",
+                        child.display()
+                    ))
+                })?;
+            }
         } else {
             apply_owner_and_protected_dacl(&child, false, owner_sid, dacl)?;
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let child = entry.path();
+            if is_reparse_point(&child) {
+                return Err(OmvixError::PermissionDenied(format!(
+                    "Refusing unexpected reparse point inside ProgramData folder: {}",
+                    child.display()
+                )));
+            }
+            let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+            apply_owner_and_protected_dacl(&child, is_dir, owner_sid, dacl)?;
         }
     }
 
@@ -426,10 +470,19 @@ pub(crate) fn remove_dir_tree_no_reparse(dir: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn schedule_delete_on_reboot(path: &Path) -> bool {
-    if is_reparse_point(path) {
+    let install_dir = crate::paths::install_dir();
+    let program_data_dir = crate::paths::omvix_program_data_dir();
+    if !path_starts_with_dir(path, &install_dir) && !path_starts_with_dir(path, &program_data_dir) {
         tracing::warn!(
             path = %path.display(),
-            "Refusing to schedule MoveFileExW delete-on-reboot on reparse point"
+            "Refusing to schedule MoveFileExW delete-on-reboot outside admin-protected directories"
+        );
+        return false;
+    }
+    if is_reparse_point(path) || has_reparse_ancestor(path) {
+        tracing::warn!(
+            path = %path.display(),
+            "Refusing to schedule MoveFileExW delete-on-reboot on reparse point or reparse ancestor"
         );
         return false;
     }
@@ -534,5 +587,14 @@ mod tests {
 
         remove_dir_tree_no_reparse(&root).expect("tree removal succeeds");
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn has_reparse_ancestor_and_schedule_delete_on_reboot_enforce_boundaries() {
+        let user_temp_file = std::env::temp_dir().join("omvix_not_protected.txt");
+        assert!(!schedule_delete_on_reboot(&user_temp_file));
+        assert!(!has_reparse_ancestor(Path::new(
+            r"C:\OmvixNonExistentPath\child\file.txt"
+        )));
     }
 }

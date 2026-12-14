@@ -1,5 +1,8 @@
 use crate::paths;
-use crate::security_fs::{is_reparse_point, same_file, schedule_delete_on_reboot};
+use crate::security_fs::{
+    has_reparse_ancestor, is_reparse_point, path_starts_with_dir, same_file,
+    schedule_delete_on_reboot,
+};
 use crate::system_info::is_process_elevated;
 use omvix_core::{InstalledCopyStatus, OmvixError, Result};
 use std::fs;
@@ -168,11 +171,21 @@ pub fn extract_task_command_from_xml(xml: &str) -> Option<String> {
     (!unescaped.is_empty()).then_some(unescaped)
 }
 
+fn query_task_in_session(session: &TaskSchedulerSession) -> (bool, Option<String>) {
+    match unsafe { session.root.GetTask(&BSTR::from(TASK_NAME)) } {
+        Ok(task) => {
+            let cmd = unsafe { task.Xml() }
+                .ok()
+                .and_then(|xml| extract_task_command_from_xml(&xml.to_string()));
+            (true, cmd)
+        }
+        Err(_) => (false, None),
+    }
+}
+
 pub fn query_elevated_task_command() -> Option<String> {
     let session = TaskSchedulerSession::connect().ok()?;
-    let task = unsafe { session.root.GetTask(&BSTR::from(TASK_NAME)) }.ok()?;
-    let xml = unsafe { task.Xml() }.ok()?.to_string();
-    extract_task_command_from_xml(&xml)
+    query_task_in_session(&session).1
 }
 
 fn paths_equal_ci(a: &Path, b: &Path) -> bool {
@@ -278,16 +291,34 @@ pub fn install_or_update_gui_copy(source_exe: &Path) -> Result<PathBuf> {
     }
 
     let dir = paths::install_dir();
-    if is_reparse_point(&dir) {
+    if is_reparse_point(&dir) || has_reparse_ancestor(&dir) {
         return Err(OmvixError::PermissionDenied(format!(
             "Refusing to install into reparse point {}",
             dir.display()
         )));
     }
+    if is_reparse_point(source_exe) || has_reparse_ancestor(source_exe) {
+        return Err(OmvixError::PermissionDenied(format!(
+            "Refusing to install from reparse point source {}",
+            source_exe.display()
+        )));
+    }
     fs::create_dir_all(&dir)?;
 
     let target = paths::installed_gui_exe();
+    if is_reparse_point(&target) {
+        return Err(OmvixError::PermissionDenied(format!(
+            "Refusing to overwrite reparse point {}",
+            target.display()
+        )));
+    }
     let old_base = dir.join("omvix-hub.exe.old");
+    if is_reparse_point(&old_base) {
+        return Err(OmvixError::PermissionDenied(format!(
+            "Refusing to remove reparse point backup {}",
+            old_base.display()
+        )));
+    }
     if old_base.exists() {
         let _ = fs::remove_file(&old_base);
     }
@@ -425,8 +456,27 @@ fn set_registry_autostart(enabled: bool, exe_path: &Path) -> Result<()> {
     }
 }
 
-pub fn create_elevated_task(exe_path: &Path) -> Result<()> {
-    let session = TaskSchedulerSession::connect()?;
+fn validate_installed_task_exe(exe_path: &Path) -> Result<()> {
+    let install_dir = paths::install_dir();
+    let installed_exe = paths::installed_gui_exe();
+    if is_reparse_point(exe_path) || has_reparse_ancestor(exe_path) {
+        return Err(OmvixError::PermissionDenied(format!(
+            "Refusing elevated startup task for reparse point path: {}",
+            exe_path.display()
+        )));
+    }
+    if !path_starts_with_dir(exe_path, &install_dir) || !same_file(exe_path, &installed_exe) {
+        return Err(OmvixError::PermissionDenied(format!(
+            "Elevated startup task target must be installed copy {}: got {}",
+            installed_exe.display(),
+            exe_path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn register_task_in_session(session: &TaskSchedulerSession, exe_path: &Path) -> Result<()> {
+    validate_installed_task_exe(exe_path)?;
     let xml = build_elevated_task_xml_string(exe_path);
     let empty = VARIANT::default();
     unsafe {
@@ -442,6 +492,12 @@ pub fn create_elevated_task(exe_path: &Path) -> Result<()> {
     }
     .map_err(|e| OmvixError::PermissionDenied(format!("ITaskFolder::RegisterTask failed: {e}")))?;
     Ok(())
+}
+
+pub fn create_elevated_task(exe_path: &Path) -> Result<()> {
+    validate_installed_task_exe(exe_path)?;
+    let session = TaskSchedulerSession::connect()?;
+    register_task_in_session(&session, exe_path)
 }
 
 fn delete_elevated_task() -> Result<()> {
@@ -468,7 +524,8 @@ pub fn verify_and_repair_autostart_task(current_exe: &Path, config_enabled: bool
     if !is_process_elevated() {
         return Ok(false);
     }
-    let task_exists = is_elevated_task_autostart_enabled();
+    let session = TaskSchedulerSession::connect()?;
+    let (task_exists, task_cmd) = query_task_in_session(&session);
     if !config_enabled && !task_exists {
         return Ok(false);
     }
@@ -478,7 +535,6 @@ pub fn verify_and_repair_autostart_task(current_exe: &Path, config_enabled: bool
         // Ensure a stale non-elevated HKCU Run entry cannot spawn a duplicate copy at logon.
         let _ = set_registry_autostart(false, &installed);
     }
-    let task_cmd = query_elevated_task_command();
     let cmd_ok = task_cmd
         .as_deref()
         .is_some_and(|c| paths_equal_ci(Path::new(c), &installed));
@@ -490,7 +546,7 @@ pub fn verify_and_repair_autostart_task(current_exe: &Path, config_enabled: bool
     if !installed.is_file() {
         install_or_update_gui_copy(current_exe)?;
     }
-    create_elevated_task(&installed)?;
+    register_task_in_session(&session, &installed)?;
     let _ = set_registry_autostart(false, &installed);
     tracing::info!(
         prev_cmd = ?task_cmd,
@@ -523,6 +579,7 @@ pub fn register_installed_autostart_task(exe_path: &Path) -> Result<()> {
                 .to_string(),
         ));
     }
+    validate_installed_task_exe(exe_path)?;
     create_elevated_task(exe_path)?;
     let _ = set_registry_autostart(false, exe_path);
     let _ = set_registry_autostart(false, &paths::installed_gui_exe());
@@ -756,5 +813,12 @@ mod tests {
         assert!(set_autostart(true, &exe).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_installed_task_exe_rejects_untrusted_paths() {
+        let outside = std::env::temp_dir().join("omvix_untrusted_task.exe");
+        assert!(validate_installed_task_exe(&outside).is_err());
+        assert!(create_elevated_task(&outside).is_err());
     }
 }

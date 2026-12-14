@@ -7,8 +7,9 @@ use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, POINT};
 use windows::Win32::System::Diagnostics::Etw::{
     CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, StartTraceW,
-    CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
+    CONTROLTRACE_HANDLE, ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2,
+    EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_TYPE_EVENT_ID,
+    EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
     EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD,
     PROCESS_TRACE_MODE_REAL_TIME, WNODE_FLAG_TRACED_GUID,
 };
@@ -92,35 +93,99 @@ struct EtwSharedContext {
 }
 
 unsafe extern "system" fn on_etw_event_record(record: *mut EVENT_RECORD) {
-    if record.is_null() {
-        return;
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if record.is_null() {
+            return;
+        }
+        let rec = unsafe { &*record };
+        if rec.UserContext.is_null() {
+            return;
+        }
+        let ctx = unsafe { &*(rec.UserContext as *const EtwSharedContext) };
+        if ctx.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if !is_tracked_present_event(
+            &rec.EventHeader.ProviderId,
+            rec.EventHeader.EventDescriptor.Id,
+        ) {
+            return;
+        }
+        let pid = rec.EventHeader.ProcessId;
+        let ts_secs = qpc_to_secs(rec.EventHeader.TimeStamp, ctx.qpc_freq);
+        if let Ok(mut guard) = ctx.tracker.lock() {
+            guard.record_present(pid, ts_secs);
+        }
+    }));
+}
+
+#[repr(C)]
+struct EventIdFilterPayload<const N: usize> {
+    filter_in: u8,
+    reserved: u8,
+    count: u16,
+    events: [u16; N],
+}
+
+fn enable_filtered_provider<const N: usize>(
+    session_handle: CONTROLTRACE_HANDLE,
+    provider_id: &GUID,
+    event_ids: [u16; N],
+) -> windows::Win32::Foundation::WIN32_ERROR {
+    let payload = EventIdFilterPayload {
+        filter_in: 1,
+        reserved: 0,
+        count: N as u16,
+        events: event_ids,
+    };
+    let mut filter_desc = EVENT_FILTER_DESCRIPTOR {
+        Ptr: (&payload as *const EventIdFilterPayload<N>) as u64,
+        Size: std::mem::size_of::<EventIdFilterPayload<N>>() as u32,
+        Type: EVENT_FILTER_TYPE_EVENT_ID,
+    };
+    let params = ENABLE_TRACE_PARAMETERS {
+        Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
+        EnableProperty: 0,
+        ControlFlags: 0,
+        SourceId: GUID::zeroed(),
+        EnableFilterDesc: &mut filter_desc,
+        FilterDescCount: 1,
+    };
+    let err = unsafe {
+        EnableTraceEx2(
+            session_handle,
+            provider_id,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
+            TRACE_LEVEL_INFORMATION,
+            u64::MAX,
+            0,
+            0,
+            Some(&params),
+        )
+    };
+    if err == ERROR_SUCCESS {
+        return err;
     }
-    let rec = unsafe { &*record };
-    if rec.UserContext.is_null() {
-        return;
-    }
-    let ctx = unsafe { &*(rec.UserContext as *const EtwSharedContext) };
-    if ctx.stop.load(Ordering::Relaxed) {
-        return;
-    }
-    if !is_tracked_present_event(
-        &rec.EventHeader.ProviderId,
-        rec.EventHeader.EventDescriptor.Id,
-    ) {
-        return;
-    }
-    let pid = rec.EventHeader.ProcessId;
-    let ts_secs = qpc_to_secs(rec.EventHeader.TimeStamp, ctx.qpc_freq);
-    if let Ok(mut guard) = ctx.tracker.lock() {
-        guard.record_present(pid, ts_secs);
+    unsafe {
+        EnableTraceEx2(
+            session_handle,
+            provider_id,
+            EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
+            TRACE_LEVEL_INFORMATION,
+            u64::MAX,
+            0,
+            0,
+            None,
+        )
     }
 }
 
-fn build_trace_properties_buffer() -> (Vec<u8>, *mut EVENT_TRACE_PROPERTIES) {
+fn build_trace_properties_buffer() -> (Vec<u64>, *mut EVENT_TRACE_PROPERTIES) {
     let session_u16: Vec<u16> = SESSION_NAME.encode_utf16().chain(Some(0)).collect();
     let header_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
     let total_size = header_size + session_u16.len() * std::mem::size_of::<u16>() + 32;
-    let mut buf = vec![0u8; total_size];
+    let qwords = total_size.div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; qwords];
     let props_ptr = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
     unsafe {
         let props = &mut *props_ptr;
@@ -135,7 +200,7 @@ fn build_trace_properties_buffer() -> (Vec<u8>, *mut EVENT_TRACE_PROPERTIES) {
         props.FlushTimer = 1;
         props.LoggerNameOffset = header_size as u32;
 
-        let name_dst = buf.as_mut_ptr().add(header_size) as *mut u16;
+        let name_dst = (buf.as_mut_ptr() as *mut u8).add(header_size) as *mut u16;
         std::ptr::copy_nonoverlapping(session_u16.as_ptr(), name_dst, session_u16.len());
     }
     (buf, props_ptr)
@@ -213,30 +278,16 @@ impl EtwFpsMonitor {
             };
         }
 
-        let err_dxgi = unsafe {
-            EnableTraceEx2(
-                session_handle,
-                &DXGI_PROVIDER_GUID,
-                EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
-                TRACE_LEVEL_INFORMATION,
-                u64::MAX,
-                0,
-                0,
-                None,
-            )
-        };
-        let err_d3d9 = unsafe {
-            EnableTraceEx2(
-                session_handle,
-                &D3D9_PROVIDER_GUID,
-                EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
-                TRACE_LEVEL_INFORMATION,
-                u64::MAX,
-                0,
-                0,
-                None,
-            )
-        };
+        let err_dxgi = enable_filtered_provider(
+            session_handle,
+            &DXGI_PROVIDER_GUID,
+            [DXGI_EVENT_PRESENT_START, DXGI_EVENT_PRESENT_MPO_START],
+        );
+        let err_d3d9 = enable_filtered_provider(
+            session_handle,
+            &D3D9_PROVIDER_GUID,
+            [D3D9_EVENT_PRESENT_START],
+        );
         if err_dxgi != ERROR_SUCCESS && err_d3d9 != ERROR_SUCCESS {
             tracing::warn!(
                 dxgi = err_dxgi.0,
@@ -365,5 +416,15 @@ mod tests {
         assert_eq!(qpc_to_secs(10_000_000, 10_000_000), 1.0);
         assert_eq!(qpc_to_secs(0, 10_000_000), 0.0);
         assert_eq!(qpc_to_secs(500, 0), 0.0);
+    }
+
+    #[test]
+    fn trace_properties_buffer_matches_alignment_of_event_trace_properties() {
+        let (buf, ptr) = build_trace_properties_buffer();
+        let align = std::mem::align_of::<EVENT_TRACE_PROPERTIES>();
+        assert_eq!((ptr as usize) % align, 0);
+        assert!(
+            buf.len() * std::mem::size_of::<u64>() >= std::mem::size_of::<EVENT_TRACE_PROPERTIES>()
+        );
     }
 }
