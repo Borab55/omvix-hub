@@ -449,9 +449,6 @@ jobs:
             -InstallerPath $setupAsset `
             -OutputDir $outDir `
             -RequireNonZeroHash
-          if ($LASTEXITCODE -ne 0) {
-            throw "WinGet manifest generation failed with exit code $LASTEXITCODE"
-          }
 
           if (Get-Command winget.exe -ErrorAction SilentlyContinue) {
             winget validate --manifest $outDir

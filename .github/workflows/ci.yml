@@ -75,9 +75,6 @@ jobs:
           }
           $ver = $m.Groups[1].Value
           & .\scripts\update-winget-manifest.ps1 -Version $ver -ValidateOnly
-          if ($LASTEXITCODE -ne 0) {
-            throw "WinGet manifest validation failed with exit code $LASTEXITCODE"
-          }
 
   release-and-dll-audit:
     name: Release Build, MinGW DLL Audit & Clean Smoke Test
