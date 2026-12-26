@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en.json/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-27
+
 ### Fixed
 - **Battery `Hold` Overwrite Race on Hibernate & Fast Startup Shutdown (`omvix-core`, `omvix-windows`, `omvix-hub`):**
   - Paused `OmvixBatteryService` polling & config-reload writes (`DaemonPowerGate` with awake-tick failsafe) and GUI `poll_battery_step` charge writes (`system_suspended` + 2s duplicate `SystemSuspending` debounce) across `PBT_APMSUSPEND` / shutdown until `Resume` so Windows `hiberfil.sys` flush delays cannot overwrite `0x2B Hold (0x0300)` back to `Inhibit (0x0500)`.

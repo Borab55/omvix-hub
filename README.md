@@ -1,4 +1,4 @@
-# Omvix Hub (`v0.9.0`)
+# Omvix Hub (`v0.9.1`)
 
 **HP Victus & OMEN** dizüstü bilgisayarlar için **Rust** ile geliştirilmiş; hafif, telemetrisiz (sıfır telemetry/bulut bağlantısı), güvenli donanım koruma katmanlarına sahip performans, bağımsız CPU/GPU fan, batarya sağlığı, klavye aydınlatma ve ekran kontrol merkezi.
 
