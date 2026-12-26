@@ -19,6 +19,7 @@ pub mod traits;
 pub mod updater;
 
 pub use app_profiles::{AppProfileRule, AppProfilesConfig};
+pub use battery_care::{apply_charge_mode_verified, ChargeWriteVerification};
 pub use battery_history::{BatteryHealthHistory, BatteryHealthRecord};
 pub use config::{
     AppConfig, BatteryProfile, ConfigLoadOutcome, CustomThemeConfig, LightingProfile,

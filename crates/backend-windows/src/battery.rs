@@ -1,6 +1,9 @@
 use crate::wmi_bios::{describe_wmi_return_code, format_hex, HpWmiBios, OutputSize};
 use crate::wmi_com::{get_u32, WmiConnection};
-use omvix_core::{BatteryChargeMode, BatteryLimitBackend, BatteryStatus, OmvixError, Result};
+use omvix_core::{
+    apply_charge_mode_verified, BatteryChargeMode, BatteryLimitBackend, BatteryStatus,
+    ChargeWriteVerification, OmvixError, Result,
+};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -146,6 +149,23 @@ impl WindowsBatteryBackend {
         });
         res.unwrap_or((BatteryChargeMode::Unknown, None))
     }
+
+    pub fn set_charge_mode_verified(
+        &self,
+        mode: BatteryChargeMode,
+        max_attempts: u8,
+    ) -> ChargeWriteVerification {
+        apply_charge_mode_verified(
+            mode,
+            max_attempts,
+            || self.read_firmware_charge_mode(),
+            |m| self.set_charge_mode(m),
+            |_| {
+                HpWmiBios::invalidate_thread_cache();
+                std::thread::sleep(Duration::from_millis(80));
+            },
+        )
+    }
 }
 
 impl BatteryLimitBackend for WindowsBatteryBackend {
@@ -207,6 +227,10 @@ impl BatteryLimitBackend for WindowsBatteryBackend {
             current_mode,
             raw_mode_hex,
         })
+    }
+
+    fn read_firmware_charge_mode(&self) -> (BatteryChargeMode, Option<String>) {
+        Self::query_firmware_charge_mode()
     }
 
     fn set_charge_mode(&self, mode: BatteryChargeMode) -> Result<()> {

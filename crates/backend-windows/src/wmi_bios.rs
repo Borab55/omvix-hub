@@ -1,6 +1,7 @@
 use crate::wmi_com::{
-    get_method_in_params, get_object, get_string, get_u32, get_u8_array, put_variant,
-    set_root_wmi_cache_enabled, variant_from_u32, variant_from_u8_array, WmiConnection,
+    get_method_in_params, get_object, get_string, get_u32, get_u8_array, invalidate_root_wmi_cache,
+    put_variant, set_root_wmi_cache_enabled, variant_from_u32, variant_from_u8_array,
+    WmiConnection,
 };
 use omvix_core::thermal::DEFAULT_MAX_FAN_LEVEL;
 use omvix_core::{OmvixError, Result, WmiProbeEntry};
@@ -95,9 +96,21 @@ impl HpWmiBios {
         ThreadWmiSessionGuard
     }
 
+    /// Drops the current thread's cached `HpWmiBios` and `root\WMI` COM proxies so the next call
+    /// establishes fresh sessions (e.g. after S4 Hibernate / Resume or transient WMI errors).
+    pub fn invalidate_thread_cache() {
+        BIOS_CACHE.with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                *slot = None;
+            }
+        });
+        invalidate_root_wmi_cache();
+    }
+
     /// Runs `f` against the thread's cached `HpWmiBios` session when caching is active,
-    /// or connects once for ad-hoc callers. Automatically invalidates cache on transport failures.
-    pub fn with_cached<T>(f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+    /// or connects once for ad-hoc callers. Automatically reconnects and retries once if a
+    /// pre-existing cached session fails with `WmiUnavailable`.
+    pub fn with_cached<T>(mut f: impl FnMut(&Self) -> Result<T>) -> Result<T> {
         let enabled = BIOS_CACHE_DEPTH.with(|c| c.get() > 0);
         if !enabled {
             let bios = Self::connect()?;
@@ -109,12 +122,25 @@ impl HpWmiBios {
                 let bios = Self::connect()?;
                 return f(&bios);
             };
+            let had_cached = slot.is_some();
             if slot.is_none() {
                 *slot = Some(Self::connect()?);
             }
             let res = f(slot.as_ref().expect("HpWmiBios session populated"));
             if matches!(&res, Err(OmvixError::WmiUnavailable(_))) {
                 *slot = None;
+                if had_cached {
+                    tracing::debug!(
+                        "Cached HpWmiBios session failed; reconnecting and retrying once"
+                    );
+                    let fresh = Self::connect()?;
+                    *slot = Some(fresh);
+                    let retry_res = f(slot.as_ref().expect("HpWmiBios session reconnected"));
+                    if matches!(&retry_res, Err(OmvixError::WmiUnavailable(_))) {
+                        *slot = None;
+                    }
+                    return retry_res;
+                }
             }
             res
         })

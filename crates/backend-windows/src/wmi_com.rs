@@ -45,6 +45,14 @@ thread_local! {
     static ROOT_WMI_CONN_CACHE: RefCell<Option<WmiConnection>> = const { RefCell::new(None) };
 }
 
+pub(crate) fn invalidate_root_wmi_cache() {
+    ROOT_WMI_CONN_CACHE.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = None;
+        }
+    });
+}
+
 pub(crate) fn set_root_wmi_cache_enabled(enabled: bool) {
     let next_depth = WMI_CONN_CACHE_DEPTH.with(|c| {
         let cur = c.get();
@@ -75,7 +83,8 @@ pub struct WmiConnection {
 
 impl WmiConnection {
     /// Executes `f` using a persistent `root\WMI` connection when thread caching is enabled.
-    pub(crate) fn with_cached_root_wmi<T>(f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+    /// Automatically reconnects and retries once if a pre-existing cached connection fails with `WmiUnavailable`.
+    pub(crate) fn with_cached_root_wmi<T>(mut f: impl FnMut(&Self) -> Result<T>) -> Result<T> {
         let enabled = WMI_CONN_CACHE_DEPTH.with(|c| c.get() > 0);
         if !enabled {
             let conn = Self::connect(r"root\WMI")?;
@@ -87,12 +96,25 @@ impl WmiConnection {
                 let conn = Self::connect(r"root\WMI")?;
                 return f(&conn);
             };
+            let had_cached = slot.is_some();
             if slot.is_none() {
                 *slot = Some(Self::connect(r"root\WMI")?);
             }
             let res = f(slot.as_ref().expect("root\\WMI connection populated"));
             if matches!(&res, Err(OmvixError::WmiUnavailable(_))) {
                 *slot = None;
+                if had_cached {
+                    tracing::debug!(
+                        "Cached root\\WMI connection failed; reconnecting and retrying once"
+                    );
+                    let fresh = Self::connect(r"root\WMI")?;
+                    *slot = Some(fresh);
+                    let retry_res = f(slot.as_ref().expect("root\\WMI reconnected"));
+                    if matches!(&retry_res, Err(OmvixError::WmiUnavailable(_))) {
+                        *slot = None;
+                    }
+                    return retry_res;
+                }
             }
             res
         })

@@ -269,6 +269,11 @@ impl BatteryLimitBackend for MockRig {
         Ok(self.inner.lock().unwrap().battery_status.clone())
     }
 
+    fn read_firmware_charge_mode(&self) -> (BatteryChargeMode, Option<String>) {
+        let g = self.inner.lock().unwrap();
+        (g.battery_status.current_mode, Some("MOCK".to_string()))
+    }
+
     fn set_charge_mode(&self, mode: BatteryChargeMode) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
         g.battery_status.current_mode = mode;
@@ -2365,4 +2370,67 @@ fn integration_toggle_overlay_flips_state_and_publishes_synced_config() {
     assert_eq!(out.len(), 2);
     assert!(matches!(out[0], WorkerCommand::ToggleOverlay));
     assert!(matches!(out[1], WorkerCommand::ToggleOverlay));
+}
+
+#[test]
+fn integration_suspend_pauses_battery_polling_so_hold_is_not_overwritten_until_resume() {
+    let dir = TempDirGuard::create("suspend_hold_race");
+    let mut cfg = AppConfig::default();
+    cfg.battery.enabled = true;
+    cfg.battery.mode = BatteryChargeMode::Inhibit;
+    cfg.battery.stop_threshold_pct = 80;
+    cfg.battery.start_threshold_pct = 75;
+    cfg.battery.hold_when_shutdown = true;
+
+    let rig = MockRig::new(MockHardwareState::default());
+    let (mut engine, _state) = make_test_engine(&rig, cfg, "8C99", true, None, dir.path());
+    let (tx, _rx) = mpsc::channel();
+    let visible = Arc::new(AtomicBool::new(true));
+
+    // Normal poll at default 82% applies Inhibit.
+    assert!(engine.poll_battery_step());
+    assert_eq!(
+        rig.inner.lock().unwrap().battery_mode_writes,
+        vec![BatteryChargeMode::Inhibit]
+    );
+
+    // Entering suspend applies Hold; duplicate suspend broadcast within 2s is debounced.
+    let (ack1, rx1) = mpsc::channel();
+    engine.handle_command(WorkerCommand::SystemSuspending(ack1), &tx, &None, &visible);
+    rx1.recv_timeout(Duration::from_secs(1)).expect("ack1");
+    let (ack2, rx2) = mpsc::channel();
+    engine.handle_command(WorkerCommand::SystemSuspending(ack2), &tx, &None, &visible);
+    rx2.recv_timeout(Duration::from_secs(1)).expect("ack2");
+    assert_eq!(
+        rig.inner.lock().unwrap().battery_mode_writes,
+        vec![BatteryChargeMode::Inhibit, BatteryChargeMode::Hold]
+    );
+
+    // Repeated polls while Windows writes hiberfil.sys must NOT overwrite Hold back to Inhibit.
+    assert!(engine.poll_battery_step());
+    assert!(engine.poll_battery_step());
+    assert_eq!(
+        rig.inner.lock().unwrap().battery_status.current_mode,
+        BatteryChargeMode::Hold
+    );
+    assert_eq!(
+        rig.inner.lock().unwrap().battery_mode_writes,
+        vec![BatteryChargeMode::Inhibit, BatteryChargeMode::Hold]
+    );
+
+    // After SystemResumed, normal battery polling resumes and re-applies Inhibit cleanly.
+    engine.handle_command(WorkerCommand::SystemResumed, &tx, &None, &visible);
+    assert!(engine.poll_battery_step());
+    assert_eq!(
+        rig.inner.lock().unwrap().battery_status.current_mode,
+        BatteryChargeMode::Inhibit
+    );
+    assert_eq!(
+        rig.inner.lock().unwrap().battery_mode_writes,
+        vec![
+            BatteryChargeMode::Inhibit,
+            BatteryChargeMode::Hold,
+            BatteryChargeMode::Inhibit
+        ]
+    );
 }

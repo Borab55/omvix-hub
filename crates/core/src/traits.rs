@@ -26,6 +26,12 @@ pub trait ThermalFanBackend: Send + Sync {
 pub trait BatteryLimitBackend: Send + Sync {
     fn get_battery_status(&self) -> Result<BatteryStatus>;
     fn set_charge_mode(&self, mode: BatteryChargeMode) -> Result<()>;
+
+    /// Cheaply queries the firmware's current 0x2B charge mode and raw hex bytes
+    /// without full WMI capacity/rate telemetry queries.
+    fn read_firmware_charge_mode(&self) -> (BatteryChargeMode, Option<String>) {
+        (BatteryChargeMode::Unknown, None)
+    }
 }
 
 /// Keyboard backlight controller (white backlight, 1-zone RGB, or 4-zone RGB).

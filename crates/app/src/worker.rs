@@ -867,6 +867,8 @@ struct WorkerEngine {
     last_overlay_telemetry_seq: u64,
     last_bat_svc_cfg_mtime: Option<std::time::SystemTime>,
     hw_fan_override_active: Arc<AtomicBool>,
+    system_suspended: bool,
+    system_suspended_at: Option<Instant>,
 }
 
 #[cfg(windows)]
@@ -1474,6 +1476,8 @@ impl WorkerEngine {
             last_overlay_telemetry_seq: 0,
             last_bat_svc_cfg_mtime: None,
             hw_fan_override_active,
+            system_suspended: false,
+            system_suspended_at: None,
         }
     }
 
@@ -2277,7 +2281,24 @@ impl WorkerEngine {
         } else {
             self.last_bat_svc_cfg_mtime = None;
         }
-        if self.safe_mode.is_none()
+        if self.system_suspended {
+            if self
+                .system_suspended_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(60))
+            {
+                tracing::warn!(
+                    "GUI suspend pause failsafe elapsed (60s without SystemResumed); resuming battery polling"
+                );
+                self.system_suspended = false;
+                self.system_suspended_at = None;
+            } else {
+                tracing::trace!(
+                    "Skipping battery charge write while system suspend/shutdown is active"
+                );
+            }
+        }
+        if !self.system_suspended
+            && self.safe_mode.is_none()
             && self.bios_writes_allowed
             && self.cfg.battery.enabled
             && !conflict_active
@@ -2420,6 +2441,17 @@ impl WorkerEngine {
                 tracing::info!("User exited Safe Mode; hardware controls enabled");
             }
             WorkerCommand::SystemSuspending(ack) => {
+                if self.system_suspended
+                    && self
+                        .system_suspended_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+                {
+                    tracing::debug!("Debounced duplicate SystemSuspending broadcast");
+                    let _ = ack.send(());
+                    return false;
+                }
+                self.system_suspended = true;
+                self.system_suspended_at = Some(Instant::now());
                 tracing::info!("System suspending -> applying Fan Auto & Battery off-state safety");
                 self.stop_overlay();
                 self.sync_keyboard_backlight_from_hw(false);
@@ -2427,6 +2459,8 @@ impl WorkerEngine {
                 let _ = ack.send(());
             }
             WorkerCommand::SystemShuttingDown(ack) => {
+                self.system_suspended = true;
+                self.system_suspended_at = Some(Instant::now());
                 tracing::info!(
                     "System shutting down -> applying Fan Auto & Battery off-state safety"
                 );
@@ -2439,7 +2473,14 @@ impl WorkerEngine {
                 let _ = ack.send(());
             }
             WorkerCommand::SystemResumed => {
+                self.system_suspended = false;
+                self.system_suspended_at = None;
+                #[cfg(windows)]
+                HpWmiBios::invalidate_thread_cache();
+                let (fw_wake, raw_wake) = self.backends.battery.read_firmware_charge_mode();
                 tracing::info!(
+                    ?fw_wake,
+                    raw_wake = ?raw_wake,
                     "System resumed from sleep/standby -> restoring Omvix hardware state"
                 );
                 self.thermal_guard.reset();
@@ -4111,7 +4152,7 @@ impl WorkerEngine {
         false
     }
 
-    fn apply_off_state_safety(&self, reason: &str) {
+    fn apply_off_state_safety(&mut self, reason: &str) {
         let t_total = Instant::now();
         let mut fan_ms = 0u128;
         let mut battery_ms = 0u128;
@@ -4142,26 +4183,17 @@ impl WorkerEngine {
             fan_ms = t_fan.elapsed().as_millis();
         }
 
-        if bios_allowed
-            && !self.backends.os.is_battery_service_running()
-            && self.cfg.battery.enabled
-        {
-            let t_bat = Instant::now();
-            if !self.cfg.battery.hold_when_shutdown {
-                if let Err(err) = self
-                    .backends
-                    .battery
-                    .set_charge_mode(BatteryChargeMode::Auto)
-                {
-                    tracing::warn!(%reason, "Failed to restore normal battery charging: {err}");
-                } else {
-                    tracing::info!(%reason, "Restored normal battery charging (0x2B Auto)");
-                }
-            } else if !self
-                .cfg
-                .battery
-                .is_travel_charge_active(chrono::Utc::now().timestamp())
-            {
+        let own_svc_running = self.backends.os.is_battery_service_running();
+        if bios_allowed && self.cfg.battery.enabled {
+            if own_svc_running {
+                tracing::info!(
+                    %reason,
+                    "Skipping GUI battery off-state write; OmvixBatteryService owns 0x2B"
+                );
+            } else {
+                let t_bat = Instant::now();
+                let now_utc = chrono::Utc::now().timestamp();
+                let travel_active = self.cfg.battery.is_travel_charge_active(now_utc);
                 let fast_pct = self.backends.os.read_fast_battery_pct().or_else(|| {
                     self.state.lock().ok().and_then(|s| {
                         s.telemetry
@@ -4169,21 +4201,53 @@ impl WorkerEngine {
                             .or_else(|| s.battery_status.as_ref().map(|b| b.charge_percent))
                     })
                 });
-                if let Some(pct) = fast_pct {
-                    if pct >= 40 && pct >= self.cfg.battery.start_threshold_pct {
-                        if let Err(err) = self
-                            .backends
-                            .battery
-                            .set_charge_mode(BatteryChargeMode::Hold)
-                        {
-                            tracing::warn!(%reason, "Failed to apply Hold mode: {err}");
-                        } else {
-                            tracing::info!(%reason, pct, "Applied fast battery Hold (0x0300)");
-                        }
+                let floor = 40u8.max(self.cfg.battery.start_threshold_pct);
+                let target = if !self.cfg.battery.hold_when_shutdown || travel_active {
+                    BatteryChargeMode::Auto
+                } else if let Some(pct) = fast_pct {
+                    if pct >= floor {
+                        BatteryChargeMode::Hold
+                    } else {
+                        BatteryChargeMode::Auto
                     }
+                } else {
+                    BatteryChargeMode::Hold
+                };
+                let ver = omvix_core::battery_care::apply_charge_mode_verified(
+                    target,
+                    2,
+                    || self.backends.battery.read_firmware_charge_mode(),
+                    |m| self.backends.battery.set_charge_mode(m),
+                    |_| {
+                        #[cfg(windows)]
+                        HpWmiBios::invalidate_thread_cache();
+                    },
+                );
+                self.last_applied_bat_mode = if ver.write_ok { Some(target) } else { None };
+                let summary = ver.format_log_summary();
+                if ver.verified {
+                    tracing::info!(
+                        %reason,
+                        pct = ?fast_pct,
+                        floor,
+                        hold_when_shutdown = self.cfg.battery.hold_when_shutdown,
+                        travel_active,
+                        summary = %summary,
+                        "Applied battery off-state charge mode"
+                    );
+                } else {
+                    tracing::warn!(
+                        %reason,
+                        pct = ?fast_pct,
+                        floor,
+                        hold_when_shutdown = self.cfg.battery.hold_when_shutdown,
+                        travel_active,
+                        summary = %summary,
+                        "Battery off-state charge mode failed verification"
+                    );
                 }
+                battery_ms = t_bat.elapsed().as_millis();
             }
-            battery_ms = t_bat.elapsed().as_millis();
         }
 
         tracing::info!(
