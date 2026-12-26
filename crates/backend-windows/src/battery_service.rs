@@ -40,7 +40,8 @@ use windows::Win32::System::Services::{
     SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+    PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND,
+    PBT_APMSUSPEND,
 };
 
 pub const SERVICE_NAME: &str = "OmvixBatteryService";
@@ -814,12 +815,78 @@ pub fn uninstall_service_zero_trace() -> Result<String> {
 
 // ======================= NATIVE WIN32 SERVICE DISPATCHER & DAEMON LOOP =======================
 
+const SUSPEND_AWAKE_FAILSAFE_TICKS: u32 = 30;
+
+#[derive(Debug, Default)]
+struct DaemonPowerGate {
+    suspended: bool,
+    awake_ticks: u32,
+}
+
+impl DaemonPowerGate {
+    fn enter_suspend(&mut self) {
+        self.suspended = true;
+        self.awake_ticks = 0;
+    }
+
+    fn on_resume(&mut self) -> (bool, u32) {
+        let was_suspended = self.suspended;
+        let ticks = self.awake_ticks;
+        self.suspended = false;
+        self.awake_ticks = 0;
+        (was_suspended, ticks)
+    }
+
+    fn is_suspended(&self) -> bool {
+        self.suspended
+    }
+
+    /// Counts active 2s loop timeouts while paused in suspend state so an aborted suspend
+    /// without a Resume broadcast eventually recovers without relying on wall-clock/QPC jumps.
+    fn on_idle_timeout_tick(&mut self) -> bool {
+        if !self.suspended {
+            return false;
+        }
+        self.awake_ticks = self.awake_ticks.saturating_add(1);
+        if self.awake_ticks >= SUSPEND_AWAKE_FAILSAFE_TICKS {
+            self.suspended = false;
+            self.awake_ticks = 0;
+            return true;
+        }
+        false
+    }
+}
+
+fn power_event_name(ev_type: u32) -> &'static str {
+    match ev_type {
+        PBT_APMSUSPEND => "PBT_APMSUSPEND",
+        PBT_APMRESUMEAUTOMATIC => "PBT_APMRESUMEAUTOMATIC",
+        PBT_APMRESUMESUSPEND => "PBT_APMRESUMESUSPEND",
+        PBT_APMRESUMECRITICAL => "PBT_APMRESUMECRITICAL",
+        PBT_APMPOWERSTATUSCHANGE => "PBT_APMPOWERSTATUSCHANGE",
+        _ => "UNKNOWN",
+    }
+}
+
+fn fmt_opt_pct(v: Option<u8>) -> String {
+    v.map_or_else(|| "none".to_string(), |p| format!("{p}%"))
+}
+
+fn fmt_opt_bool(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "none",
+    }
+}
+
 #[derive(Debug)]
 enum DaemonEvent {
     Stop,
     Shutdown(Sender<()>),
     Suspend(Sender<()>),
-    Resume,
+    Resume(u32),
+    PowerStatusChanged,
 }
 
 static DAEMON_TX: OnceLock<Mutex<Option<Sender<DaemonEvent>>>> = OnceLock::new();
@@ -913,7 +980,10 @@ unsafe extern "system" fn service_ctrl_handler(
                     let _ = ack_rx.recv_timeout(Duration::from_secs(5));
                 }
                 PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL => {
-                    send_daemon_event(DaemonEvent::Resume);
+                    send_daemon_event(DaemonEvent::Resume(dw_event_type));
+                }
+                PBT_APMPOWERSTATUSCHANGE => {
+                    send_daemon_event(DaemonEvent::PowerStatusChanged);
                 }
                 _ => {}
             }
@@ -980,132 +1050,213 @@ fn run_daemon_loop(rx: &Receiver<DaemonEvent>) -> u32 {
     let mut last_cfg_mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
     let mut last_applied: Option<BatteryChargeMode> = None;
     let mut last_eval: Option<Instant> = None;
+    let mut power_gate = DaemonPowerGate::default();
+    let mut last_ac: Option<bool> = None;
+    let mut last_resume_at: Option<Instant> = None;
+    let mut last_resume_bat: Option<(Option<bool>, Option<u8>)> = None;
 
+    let (init_ac, init_pct) = crate::telemetry::read_fast_battery_ac_and_pct();
+    let (init_fw, init_raw) = battery_be.read_firmware_charge_mode();
+    let init_travel = svc_cfg.is_travel_charge_active(chrono::Utc::now().timestamp());
     daemon_log(&format!(
-        "OmvixBatteryService started (enabled={}, stop={}%, start={}%, mode={:?}, hold_when_shutdown={})",
+        "OmvixBatteryService started (enabled={}, stop={}%, start={}%, mode={:?}, hold_when_shutdown={}, off_min={}%, travel={}, bat={}, ac={}, fw={:?}[{}])",
         svc_cfg.enabled,
         svc_cfg.stop_threshold_pct,
         svc_cfg.start_threshold_pct,
         svc_cfg.mode,
-        svc_cfg.hold_when_shutdown
+        svc_cfg.hold_when_shutdown,
+        svc_cfg.off_min_pct,
+        init_travel,
+        fmt_opt_pct(init_pct),
+        fmt_opt_bool(init_ac),
+        init_fw,
+        init_raw.as_deref().unwrap_or("-"),
     ));
 
     loop {
-        // Reload config promptly when updated from the Omvix Hub UI
-        let cur_mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
-        if cur_mtime.is_some() && cur_mtime != last_cfg_mtime {
-            if is_reparse_point(&cfg_path) {
-                last_cfg_mtime = cur_mtime;
-                daemon_log("Refusing config reload: target path is a reparse point");
-            } else if let Ok(reloaded) = BatteryServiceConfig::load_from_path(&cfg_path) {
-                last_cfg_mtime = cur_mtime;
-                svc_cfg = reloaded;
-                bat_cfg = svc_cfg.to_battery_config();
-                last_applied = None;
-                last_eval = None;
-                daemon_log(&format!(
-                    "Config reloaded (enabled={}, stop={}%, start={}%, mode={:?}, hold_when_shutdown={})",
-                    svc_cfg.enabled,
-                    svc_cfg.stop_threshold_pct,
-                    svc_cfg.start_threshold_pct,
-                    svc_cfg.mode,
-                    svc_cfg.hold_when_shutdown
-                ));
+        if !power_gate.is_suspended() {
+            // Reload config promptly when updated from the Omvix Hub UI
+            let cur_mtime = fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+            if cur_mtime.is_some() && cur_mtime != last_cfg_mtime {
+                if is_reparse_point(&cfg_path) {
+                    last_cfg_mtime = cur_mtime;
+                    daemon_log("Refusing config reload: target path is a reparse point");
+                } else if let Ok(reloaded) = BatteryServiceConfig::load_from_path(&cfg_path) {
+                    last_cfg_mtime = cur_mtime;
+                    svc_cfg = reloaded;
+                    bat_cfg = svc_cfg.to_battery_config();
+                    last_applied = None;
+                    last_eval = None;
+                    daemon_log(&format!(
+                        "Config reloaded (enabled={}, stop={}%, start={}%, mode={:?}, hold_when_shutdown={}, off_min={}%)",
+                        svc_cfg.enabled,
+                        svc_cfg.stop_threshold_pct,
+                        svc_cfg.start_threshold_pct,
+                        svc_cfg.mode,
+                        svc_cfg.hold_when_shutdown,
+                        svc_cfg.off_min_pct,
+                    ));
+                }
             }
-        }
 
-        let poll_secs = svc_cfg.poll_interval_secs.clamp(2, 60);
-        if last_eval.is_none_or(|t| t.elapsed() >= Duration::from_secs(poll_secs)) {
-            last_eval = Some(Instant::now());
-            let fast_bat = match crate::telemetry::read_fast_battery_ac_and_pct() {
-                (Some(ac), Some(pct)) => Ok((ac, pct)),
-                _ => battery_be
-                    .get_battery_status()
-                    .map(|b| (b.ac_connected, b.charge_percent)),
-            };
-            match fast_bat {
-                Ok((ac_connected, charge_percent)) => {
-                    let (target, travel_changed) = evaluate_service_tick(
-                        &mut engine,
-                        &mut svc_cfg,
-                        &mut bat_cfg,
-                        charge_percent,
-                        ac_connected,
-                        chrono::Utc::now().timestamp(),
-                    );
-                    if travel_changed {
-                        if let Err(err) = svc_cfg.save_to_path(&cfg_path) {
-                            daemon_log(&format!("Failed persisting cleared travel charge: {err}"));
-                        } else {
-                            last_cfg_mtime =
-                                fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
-                            daemon_log(
-                                "Travel charge completed/expired; cleared flag persisted to battery-service.toml",
-                            );
-                        }
-                    }
-                    if last_applied != Some(target) {
-                        match battery_be.set_charge_mode(target) {
-                            Ok(()) => {
-                                last_applied = Some(target);
+            let poll_secs = svc_cfg.poll_interval_secs.clamp(2, 60);
+            if last_eval.is_none_or(|t| t.elapsed() >= Duration::from_secs(poll_secs)) {
+                last_eval = Some(Instant::now());
+                let fast_bat = match crate::telemetry::read_fast_battery_ac_and_pct() {
+                    (Some(ac), Some(pct)) => Ok((ac, pct)),
+                    _ => battery_be
+                        .get_battery_status()
+                        .map(|b| (b.ac_connected, b.charge_percent)),
+                };
+                match fast_bat {
+                    Ok((ac_connected, charge_percent)) => {
+                        if let Some(prev_ac) = last_ac {
+                            if prev_ac != ac_connected {
                                 daemon_log(&format!(
-                                    "Applied {target:?} (bat={charge_percent}%, ac={ac_connected})",
+                                    "AC status changed (ac={prev_ac} -> {ac_connected}, bat={charge_percent}%)"
                                 ));
                             }
-                            Err(err) => {
-                                daemon_log(&format!("Failed setting {target:?}: {err}"));
+                        }
+                        last_ac = Some(ac_connected);
+
+                        let (target, travel_changed) = evaluate_service_tick(
+                            &mut engine,
+                            &mut svc_cfg,
+                            &mut bat_cfg,
+                            charge_percent,
+                            ac_connected,
+                            chrono::Utc::now().timestamp(),
+                        );
+                        if travel_changed {
+                            if let Err(err) = svc_cfg.save_to_path(&cfg_path) {
+                                daemon_log(&format!(
+                                    "Failed persisting cleared travel charge: {err}"
+                                ));
+                            } else {
+                                last_cfg_mtime =
+                                    fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+                                daemon_log(
+                                    "Travel charge completed/expired; cleared flag persisted to battery-service.toml",
+                                );
                             }
                         }
+                        if last_applied != Some(target) {
+                            let ver = battery_be.set_charge_mode_verified(target, 2);
+                            last_applied = if ver.write_ok { Some(target) } else { None };
+                            daemon_log(&format!(
+                                "Applied (bat={charge_percent}%, ac={ac_connected}) | {}",
+                                ver.format_log_summary()
+                            ));
+                        }
                     }
-                }
-                Err(err) => {
-                    daemon_log(&format!("Battery status read failed: {err}"));
+                    Err(err) => {
+                        daemon_log(&format!("Battery status read failed: {err}"));
+                    }
                 }
             }
         }
 
         match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(DaemonEvent::Stop) => {
-                if let Err(err) = battery_be.set_charge_mode(BatteryChargeMode::Auto) {
-                    daemon_log(&format!("Stop Auto restore failed: {err}"));
-                } else {
-                    daemon_log("Service stopped -> restored 0x2B Auto");
-                }
+                let ver = battery_be.set_charge_mode_verified(BatteryChargeMode::Auto, 2);
+                daemon_log(&format!("Service stopped -> {}", ver.format_log_summary()));
                 return 0;
             }
             Ok(DaemonEvent::Shutdown(ack)) => {
                 let now_utc = chrono::Utc::now().timestamp();
-                let target = match crate::telemetry::read_fast_battery_pct() {
+                let (ac_opt, pct_opt) = crate::telemetry::read_fast_battery_ac_and_pct();
+                let floor = svc_cfg.off_min_pct.max(40).max(svc_cfg.start_threshold_pct);
+                let travel = svc_cfg.is_travel_charge_active(now_utc);
+                let target = match pct_opt {
                     Some(pct) => decide_off_state_mode_at(&svc_cfg, pct, now_utc),
                     None => decide_off_state_fallback(&svc_cfg, now_utc),
                 };
-                let _ = battery_be.set_charge_mode(target);
+                let ver = battery_be.set_charge_mode_verified(target, 2);
                 daemon_log(&format!(
-                    "System shutdown/preshutdown -> applied {target:?}"
+                    "System shutdown/preshutdown (SERVICE_CONTROL_PRESHUTDOWN) -> bat={} ac={} floor={}% hold_cfg={} travel={} | {}",
+                    fmt_opt_pct(pct_opt),
+                    fmt_opt_bool(ac_opt),
+                    floor,
+                    svc_cfg.hold_when_shutdown,
+                    travel,
+                    ver.format_log_summary()
                 ));
                 let _ = ack.send(());
                 return 0;
             }
             Ok(DaemonEvent::Suspend(ack)) => {
+                power_gate.enter_suspend();
                 let now_utc = chrono::Utc::now().timestamp();
-                let target = match crate::telemetry::read_fast_battery_pct() {
+                let (ac_opt, pct_opt) = crate::telemetry::read_fast_battery_ac_and_pct();
+                let floor = svc_cfg.off_min_pct.max(40).max(svc_cfg.start_threshold_pct);
+                let travel = svc_cfg.is_travel_charge_active(now_utc);
+                let target = match pct_opt {
                     Some(pct) => decide_off_state_mode_at(&svc_cfg, pct, now_utc),
                     None => decide_off_state_fallback(&svc_cfg, now_utc),
                 };
-                last_applied = if battery_be.set_charge_mode(target).is_ok() {
-                    Some(target)
-                } else {
-                    None
-                };
-                daemon_log(&format!("System suspend/hibernate -> applied {target:?}"));
+                let ver = battery_be.set_charge_mode_verified(target, 2);
+                last_applied = if ver.write_ok { Some(target) } else { None };
+                last_eval = Some(Instant::now());
+                daemon_log(&format!(
+                    "System suspend/hibernate (PBT_APMSUSPEND) -> bat={} ac={} floor={}% hold_cfg={} travel={} | {}",
+                    fmt_opt_pct(pct_opt),
+                    fmt_opt_bool(ac_opt),
+                    floor,
+                    svc_cfg.hold_when_shutdown,
+                    travel,
+                    ver.format_log_summary()
+                ));
                 let _ = ack.send(());
             }
-            Ok(DaemonEvent::Resume) => {
-                last_applied = None;
-                last_eval = None;
-                daemon_log("System resumed -> forcing immediate charge check");
+            Ok(DaemonEvent::Resume(ev_type)) => {
+                HpWmiBios::invalidate_thread_cache();
+                let (ac_opt, pct_opt) = crate::telemetry::read_fast_battery_ac_and_pct();
+                let (fw_wake, raw_wake) = battery_be.read_firmware_charge_mode();
+                let (was_suspended, awake_ticks) = power_gate.on_resume();
+                let ev_name = power_event_name(ev_type);
+                let cur_bat = (ac_opt, pct_opt);
+                let debounced = !was_suspended
+                    && last_resume_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+                    && last_resume_bat == Some(cur_bat);
+                last_resume_at = Some(Instant::now());
+                last_resume_bat = Some(cur_bat);
+                if ac_opt.is_some() {
+                    last_ac = ac_opt;
+                }
+                daemon_log(&format!(
+                    "System resumed (event={ev_name} 0x{ev_type:X}, was_suspended={was_suspended}, awake_ticks={awake_ticks}, bat={}, ac={}, fw_on_wake={fw_wake:?}[{}]{})",
+                    fmt_opt_pct(pct_opt),
+                    fmt_opt_bool(ac_opt),
+                    raw_wake.as_deref().unwrap_or("-"),
+                    if debounced { ", debounced=true" } else { "" },
+                ));
+                if !debounced {
+                    last_applied = None;
+                    last_eval = None;
+                }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(DaemonEvent::PowerStatusChanged) => {
+                if !power_gate.is_suspended() {
+                    let (ac_opt, pct_opt) = crate::telemetry::read_fast_battery_ac_and_pct();
+                    let (fw, raw) = battery_be.read_firmware_charge_mode();
+                    daemon_log(&format!(
+                        "Power status change (PBT_APMPOWERSTATUSCHANGE) -> bat={} ac={} fw={:?}[{}]",
+                        fmt_opt_pct(pct_opt),
+                        fmt_opt_bool(ac_opt),
+                        fw,
+                        raw.as_deref().unwrap_or("-"),
+                    ));
+                    last_eval = None;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if power_gate.on_idle_timeout_tick() {
+                    daemon_log(
+                        "Suspend pause failsafe elapsed (~60s awake without Resume); resuming normal battery polling",
+                    );
+                    last_eval = None;
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return 0,
         }
     }
@@ -1276,5 +1427,31 @@ mod tests {
             decide_off_state_fallback(&cfg, 2_000_000_000),
             BatteryChargeMode::Hold
         );
+    }
+
+    #[test]
+    fn power_gate_blocks_polling_across_suspend_until_resume_and_has_awake_failsafe() {
+        let mut gate = DaemonPowerGate::default();
+        assert!(!gate.is_suspended());
+        assert!(!gate.on_idle_timeout_tick());
+
+        gate.enter_suspend();
+        assert!(gate.is_suspended());
+        for _ in 0..(SUSPEND_AWAKE_FAILSAFE_TICKS - 1) {
+            assert!(!gate.on_idle_timeout_tick());
+            assert!(gate.is_suspended());
+        }
+        let (was_suspended, awake_ticks) = gate.on_resume();
+        assert!(was_suspended);
+        assert_eq!(awake_ticks, SUSPEND_AWAKE_FAILSAFE_TICKS - 1);
+        assert!(!gate.is_suspended());
+
+        // Aborted suspend without Resume eventually auto-recovers after SUSPEND_AWAKE_FAILSAFE_TICKS.
+        gate.enter_suspend();
+        for _ in 0..(SUSPEND_AWAKE_FAILSAFE_TICKS - 1) {
+            assert!(!gate.on_idle_timeout_tick());
+        }
+        assert!(gate.on_idle_timeout_tick());
+        assert!(!gate.is_suspended());
     }
 }
