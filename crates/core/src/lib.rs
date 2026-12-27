@@ -29,8 +29,8 @@ pub use error::{OmvixError, Result};
 pub use history::{ChangeDomain, ChangeHistory, HardwareChangeEntry, RevertPayload};
 pub use i18n::I18n;
 pub use logging::{
-    clear_logs, default_log_dir, init_logging, list_log_files, tail_logs, total_log_bytes,
-    LogConfig, LogHandle, LogLevel, SizeRotatingWriter,
+    clear_logs, default_filter_directive, default_log_dir, init_logging, list_log_files, tail_logs,
+    total_log_bytes, LogConfig, LogHandle, LogLevel, SizeRotatingWriter,
 };
 pub use models::*;
 pub use overlay::{
@@ -198,7 +198,32 @@ pub fn write_bytes_atomically(path: &std::path::Path, bytes: &[u8]) -> Result<()
         )));
     }
 
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
+    #[cfg(windows)]
+    let rename_res = {
+        const OS_ERR_ACCESS_DENIED: i32 = 5;
+        const OS_ERR_SHARING_VIOLATION: i32 = 32;
+        let mut last_res = Ok(());
+        for attempt in 0..10 {
+            last_res = std::fs::rename(&tmp_path, path);
+            match &last_res {
+                Err(e)
+                    if attempt < 9
+                        && matches!(
+                            e.raw_os_error(),
+                            Some(OS_ERR_ACCESS_DENIED | OS_ERR_SHARING_VIOLATION)
+                        ) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                _ => break,
+            }
+        }
+        last_res
+    };
+    #[cfg(not(windows))]
+    let rename_res = std::fs::rename(&tmp_path, path);
+
+    if let Err(err) = rename_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err.into());
     }

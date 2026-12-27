@@ -113,6 +113,7 @@ impl DiagnosticsBackend for LinuxDiagnosticsBackend {
                 vbs_status: None,
                 hvci_running: false,
                 pawn_io_installed: false,
+                hiberboot_enabled: None,
                 undervolt_note: format!(
                     "Linux scaffold: hp-wmi={hp_wmi_loaded}, acpi_call={acpi_call_present}"
                 ),

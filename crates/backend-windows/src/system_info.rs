@@ -124,6 +124,64 @@ pub fn is_process_elevated() -> bool {
     unsafe { IsUserAnAdmin().as_bool() }
 }
 
+pub(crate) fn decode_hiberboot_dword(value: u32) -> bool {
+    value != 0
+}
+
+/// Reads Windows Fast Startup (`HiberbootEnabled`) from HKLM power session settings.
+pub fn read_hiberboot_enabled() -> Option<bool> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        REG_DWORD, REG_VALUE_TYPE,
+    };
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    let subkey = HSTRING::from(r"SYSTEM\CurrentControlSet\Control\Session Manager\Power");
+    let value_name = HSTRING::from("HiberbootEnabled");
+    let mut hkey_raw = HKEY::default();
+    let open_rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey_raw,
+        )
+    };
+    if open_rc.is_err() {
+        return None;
+    }
+    let hkey = RegKeyGuard(hkey_raw);
+
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut data = 0u32;
+    let mut data_len = std::mem::size_of::<u32>() as u32;
+    let query_rc = unsafe {
+        RegQueryValueExW(
+            hkey.0,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some((&mut data as *mut u32).cast::<u8>()),
+            Some(&mut data_len),
+        )
+    };
+    if query_rc.is_err() || value_type != REG_DWORD || data_len < 4 {
+        return None;
+    }
+    Some(decode_hiberboot_dword(data))
+}
+
 pub fn collect_security_status() -> SecurityStatus {
     let is_admin = is_process_elevated();
     let mut vbs_status = None;
@@ -144,6 +202,7 @@ pub fn collect_security_status() -> SecurityStatus {
     }
 
     let pawn_io_installed = crate::pawnio::is_pawnio_driver_installed();
+    let hiberboot_enabled = read_hiberboot_enabled();
 
     let undervolt_note = if hvci_running || vbs_status == Some(2) {
         "VBS / Memory Integrity (HVCI) is active: direct ring-0 MSR undervolting (0x150) is blocked by the Windows hypervisor. WMI/Win32 thermal, fan, boost, and battery limit controls remain available.".to_string()
@@ -158,6 +217,7 @@ pub fn collect_security_status() -> SecurityStatus {
         vbs_status,
         hvci_running,
         pawn_io_installed,
+        hiberboot_enabled,
         undervolt_note,
     }
 }
@@ -266,5 +326,12 @@ mod tests {
         assert!(!is_fan_thermal_conflict_service(
             "HpTouchpointAnalyticsService"
         ));
+    }
+
+    #[test]
+    fn decodes_hiberboot_dword() {
+        assert!(!decode_hiberboot_dword(0));
+        assert!(decode_hiberboot_dword(1));
+        assert!(decode_hiberboot_dword(2));
     }
 }

@@ -40,6 +40,8 @@ struct MockHardwareState {
     battery_service_cfg: Option<BatteryConfig>,
     fast_battery_pct: Option<u8>,
     event_log: Vec<String>,
+    last_relaxed_ec_poll: Option<bool>,
+    fail_battery_writes: bool,
 }
 
 impl Default for MockHardwareState {
@@ -64,6 +66,7 @@ impl Default for MockHardwareState {
                     vbs_status: Some(0),
                     hvci_running: false,
                     pawn_io_installed: false,
+                    hiberboot_enabled: None,
                     undervolt_note: String::new(),
                 },
                 wmi_hpqbintm_available: true,
@@ -130,6 +133,8 @@ impl Default for MockHardwareState {
             battery_service_cfg: None,
             fast_battery_pct: Some(82),
             event_log: Vec::new(),
+            last_relaxed_ec_poll: None,
+            fail_battery_writes: false,
         }
     }
 }
@@ -178,8 +183,11 @@ impl WorkerTelemetryBackend for MockRig {
         &self,
         _include_io_counters: bool,
         _allow_dgpu_wake: bool,
+        relaxed_ec_poll: bool,
     ) -> Result<TelemetrySnapshot> {
-        Ok(self.inner.lock().unwrap().telemetry_snap.clone())
+        let mut g = self.inner.lock().unwrap();
+        g.last_relaxed_ec_poll = Some(relaxed_ec_poll);
+        Ok(g.telemetry_snap.clone())
     }
 
     fn is_pawnio_active(&self) -> bool {
@@ -276,6 +284,15 @@ impl BatteryLimitBackend for MockRig {
 
     fn set_charge_mode(&self, mode: BatteryChargeMode) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
+        if g.fail_battery_writes {
+            g.battery_mode_writes.push(mode);
+            return Err(OmvixError::WmiCallFailed {
+                command: 0x00002,
+                command_type: 0x2B,
+                return_code: 5,
+                message: "simulated battery write failure".to_string(),
+            });
+        }
         g.battery_status.current_mode = mode;
         g.battery_mode_writes.push(mode);
         g.event_log.push(format!("battery:{mode:?}"));
@@ -2432,5 +2449,167 @@ fn integration_suspend_pauses_battery_polling_so_hold_is_not_overwritten_until_r
             BatteryChargeMode::Hold,
             BatteryChargeMode::Inhibit
         ]
+    );
+}
+
+#[test]
+fn integration_keep_alive_skips_auto_mode_without_crash_guard_write_and_resets_after_fan_write() {
+    let dir = TempDirGuard::create("keepalive_auto");
+    let mut cfg = AppConfig::default();
+    cfg.thermal_fan.fan_mode = FanMode::Auto;
+    cfg.thermal_fan.gpu_fan_mode = FanMode::Auto;
+    cfg.thermal_fan.keep_alive_enabled = true;
+
+    let rig = MockRig::new(MockHardwareState::default());
+    let (mut engine, _state) = make_test_engine(&rig, cfg, "8C99", true, None, dir.path());
+
+    // Auto + Auto + guard inactive -> skip without recording crash guard hardware write.
+    assert!(!engine.poll_keep_alive_step());
+    assert!(!engine.hw_applied_recorded);
+    assert_eq!(rig.inner.lock().unwrap().keep_alive_count, 0);
+
+    // Manual fan write marks fan_hw_write_since_keep_alive so run_worker_loop resets timer.
+    let (tx, _rx) = mpsc::channel();
+    let visible = Arc::new(AtomicBool::new(true));
+    engine.handle_command(
+        WorkerCommand::SetFanMode {
+            mode: FanMode::Manual,
+            gpu_mode: Some(FanMode::Manual),
+            manual_speed_pct: Some(60),
+            gpu_manual_speed_pct: Some(60),
+        },
+        &tx,
+        &None,
+        &visible,
+    );
+    assert!(engine.take_fan_hw_write_happened());
+    assert!(!engine.take_fan_hw_write_happened());
+
+    // Manual mode now allows keep-alive tick.
+    assert!(engine.poll_keep_alive_step());
+    assert_eq!(rig.inner.lock().unwrap().keep_alive_count, 1);
+}
+
+#[test]
+fn integration_relaxed_ec_poll_toggles_based_on_visibility_overlay_fan_mode_and_temps() {
+    let dir = TempDirGuard::create("relaxed_ec");
+    let mut cfg = AppConfig::default();
+    cfg.thermal_fan.fan_mode = FanMode::Auto;
+    cfg.thermal_fan.gpu_fan_mode = FanMode::Auto;
+    cfg.overlay.enabled = false;
+
+    let rig = MockRig::new(MockHardwareState::default());
+    let (mut engine, _state) = make_test_engine(&rig, cfg, "8C99", true, None, dir.path());
+
+    // Unknown initial temps stay at normal EC poll (false) until a cool reading is observed.
+    engine.poll_telemetry_step(0.5, false, false, false);
+    assert_eq!(rig.inner.lock().unwrap().last_relaxed_ec_poll, Some(false));
+
+    // Hidden + overlay off + Auto + known cool temps -> relaxed EC poll enabled.
+    engine.poll_telemetry_step(1.0, false, false, false);
+    assert_eq!(rig.inner.lock().unwrap().last_relaxed_ec_poll, Some(true));
+
+    // Visible -> immediate normal EC poll (false).
+    engine.poll_telemetry_step(2.0, true, false, false);
+    assert_eq!(rig.inner.lock().unwrap().last_relaxed_ec_poll, Some(false));
+
+    // Hidden but hot CPU (78C >= 75C) -> normal EC poll (false).
+    rig.inner.lock().unwrap().telemetry_snap.cpu_temp_c = Some(78.0);
+    engine.state.lock().unwrap().telemetry.cpu_temp_c = Some(78.0);
+    engine.poll_telemetry_step(3.0, false, false, false);
+    assert_eq!(rig.inner.lock().unwrap().last_relaxed_ec_poll, Some(false));
+
+    // Cool again but overlay enabled -> normal EC poll (false).
+    rig.inner.lock().unwrap().telemetry_snap.cpu_temp_c = Some(50.0);
+    engine.state.lock().unwrap().telemetry.cpu_temp_c = Some(50.0);
+    engine.cfg.overlay.enabled = true;
+    engine.poll_telemetry_step(4.0, false, false, false);
+    assert_eq!(rig.inner.lock().unwrap().last_relaxed_ec_poll, Some(false));
+}
+
+#[test]
+fn integration_lighting_noop_skips_wmi_write_when_hw_matches_but_updates_profile_meta() {
+    let dir = TempDirGuard::create("lighting_noop");
+    let mut cfg = AppConfig::default();
+    cfg.lighting.enabled = true;
+    cfg.lighting.brightness_pct = 80;
+    cfg.lighting.zones = [RgbColor {
+        r: 100,
+        g: 150,
+        b: 200,
+    }; 4];
+
+    let mock = MockHardwareState {
+        kbd_backlight: Some(KeyboardBacklightState {
+            enabled: true,
+            zones: vec![
+                RgbColor {
+                    r: 80,
+                    g: 120,
+                    b: 160,
+                };
+                4
+            ],
+        }),
+        ..Default::default()
+    };
+    let rig = MockRig::new(mock);
+    let (mut engine, _state) = make_test_engine(&rig, cfg, "8C99", true, None, dir.path());
+
+    // Only profile metadata changes -> hardware already matches, so 0x20009 write is skipped.
+    let mut candidate = engine.cfg.lighting.clone();
+    candidate.active_profile_id = Some("profile-rename-only".to_string());
+    engine.apply_lighting_candidate(candidate);
+    assert!(rig.inner.lock().unwrap().lighting_writes.is_empty());
+    assert_eq!(
+        engine.cfg.lighting.active_profile_id.as_deref(),
+        Some("profile-rename-only")
+    );
+
+    // Brightness change -> hardware differs, so write executes.
+    let mut changed = engine.cfg.lighting.clone();
+    changed.brightness_pct = 50;
+    engine.apply_lighting_candidate(changed);
+    assert_eq!(rig.inner.lock().unwrap().lighting_writes.len(), 1);
+}
+
+#[test]
+fn integration_external_hw_poll_interval_stretches_when_hidden() {
+    assert_eq!(external_hw_poll_interval(true), Duration::from_secs(3));
+    assert_eq!(external_hw_poll_interval(false), Duration::from_secs(60));
+}
+
+#[test]
+fn integration_gui_battery_poll_uses_verified_write_and_tracks_failure_recovery() {
+    let dir = TempDirGuard::create("gui_bat_verified");
+    let mut cfg = AppConfig::default();
+    cfg.battery.enabled = true;
+    cfg.battery.mode = BatteryChargeMode::Inhibit;
+    cfg.battery.stop_threshold_pct = 80;
+    cfg.battery.start_threshold_pct = 75;
+
+    let mock = MockHardwareState {
+        fail_battery_writes: true,
+        ..Default::default()
+    };
+    let rig = MockRig::new(mock);
+    let (mut engine, _state) = make_test_engine(&rig, cfg, "8C99", true, None, dir.path());
+
+    // Failure is tracked and does not mark last_applied_bat_mode as applied.
+    assert!(engine.poll_battery_step());
+    assert!(engine.last_gui_bat_write_error.is_some());
+    assert_eq!(engine.last_applied_bat_mode, None);
+
+    // Recovering writes & verifies Inhibit cleanly, clearing the error state.
+    rig.inner.lock().unwrap().fail_battery_writes = false;
+    assert!(engine.poll_battery_step());
+    assert!(engine.last_gui_bat_write_error.is_none());
+    assert_eq!(
+        engine.last_applied_bat_mode,
+        Some(BatteryChargeMode::Inhibit)
+    );
+    assert_eq!(
+        rig.inner.lock().unwrap().battery_status.current_mode,
+        BatteryChargeMode::Inhibit
     );
 }

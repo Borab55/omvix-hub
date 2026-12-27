@@ -22,7 +22,141 @@ use windows::Win32::Devices::Properties::{DEVPKEY_Device_PowerData, DEVPROPTYPE}
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
 const EC_POLL_INTERVAL: Duration = Duration::from_millis(1000);
+const EC_POLL_INTERVAL_RELAXED: Duration = Duration::from_millis(2500);
 const PNP_POWER_CACHE_TTL: Duration = Duration::from_millis(500);
+
+/// Returns the EC/WMI polling interval (2500 ms when idle in tray, 1000 ms otherwise).
+pub fn ec_poll_interval(relaxed: bool) -> Duration {
+    if relaxed {
+        EC_POLL_INTERVAL_RELAXED
+    } else {
+        EC_POLL_INTERVAL
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SensorTransition {
+    NoChange,
+    Failed(String),
+    Recovered,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SensorErrorTracker {
+    wmi_bios: Option<String>,
+    fan_rpm_0x2d: Option<String>,
+    chassis_0x23: Option<String>,
+    battery_wmi: Option<String>,
+    pawnio: Option<String>,
+    emi: Option<String>,
+    emi_consecutive_none: u8,
+}
+
+impl SensorErrorTracker {
+    pub(crate) fn update_slot(
+        slot: &mut Option<String>,
+        result: std::result::Result<(), String>,
+    ) -> SensorTransition {
+        match result {
+            Ok(()) => {
+                if slot.take().is_some() {
+                    SensorTransition::Recovered
+                } else {
+                    SensorTransition::NoChange
+                }
+            }
+            Err(err) => {
+                if slot.as_deref() == Some(err.as_str()) {
+                    SensorTransition::NoChange
+                } else {
+                    *slot = Some(err.clone());
+                    SensorTransition::Failed(err)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn report(sensor: &str, transition: SensorTransition) {
+        match transition {
+            SensorTransition::NoChange => {}
+            SensorTransition::Failed(err) => {
+                tracing::warn!(sensor, error = %err, "Telemetry sensor read failed");
+            }
+            SensorTransition::Recovered => {
+                tracing::info!(sensor, "Telemetry sensor recovered");
+            }
+        }
+    }
+
+    pub(crate) fn record_wmi_bios(&mut self, res: std::result::Result<(), String>) {
+        Self::report("wmi_bios", Self::update_slot(&mut self.wmi_bios, res));
+    }
+
+    pub(crate) fn record_fan_rpm(&mut self, res: std::result::Result<(), String>) {
+        Self::report(
+            "fan_rpm_0x2d",
+            Self::update_slot(&mut self.fan_rpm_0x2d, res),
+        );
+    }
+
+    pub(crate) fn record_chassis_temp(&mut self, res: std::result::Result<(), String>) {
+        Self::report(
+            "chassis_0x23",
+            Self::update_slot(&mut self.chassis_0x23, res),
+        );
+    }
+
+    pub(crate) fn record_battery_wmi(&mut self, res: std::result::Result<(), String>) {
+        Self::report("battery_wmi", Self::update_slot(&mut self.battery_wmi, res));
+    }
+
+    pub(crate) fn record_pawnio(&mut self, active: bool, reading_present: bool) {
+        if !active {
+            return;
+        }
+        let res = if reading_present {
+            Ok(())
+        } else {
+            Err("PawnIO CPU package temperature returned no reading".to_string())
+        };
+        Self::report("pawnio", Self::update_slot(&mut self.pawnio, res));
+    }
+
+    pub(crate) fn record_emi(&mut self, active: bool, reading_present: bool) {
+        if !active {
+            return;
+        }
+        if reading_present {
+            self.emi_consecutive_none = 0;
+            Self::report("emi", Self::update_slot(&mut self.emi, Ok(())));
+        } else {
+            self.emi_consecutive_none = self.emi_consecutive_none.saturating_add(1);
+            if self.emi_consecutive_none >= 2 {
+                Self::report(
+                    "emi",
+                    Self::update_slot(
+                        &mut self.emi,
+                        Err("EMI CPU package power returned no reading".to_string()),
+                    ),
+                );
+            }
+        }
+    }
+}
+
+struct EcWmiPollOutcome {
+    fan_count: Option<usize>,
+    fan_max_rpms: Vec<u32>,
+    fan_rpms: Vec<u32>,
+    chassis_temp_c: Option<f32>,
+    battery_rate_w: Option<f32>,
+    battery_voltage_v: Option<f32>,
+    battery_remaining_mwh: Option<u32>,
+    wmi_bios_err: Option<String>,
+    fan_rpm_err: Option<String>,
+    chassis_err: Option<String>,
+    battery_wmi_err: Option<String>,
+}
 
 struct TelemetryState {
     sys: System,
@@ -51,6 +185,7 @@ struct TelemetryState {
     cached_battery_rate_w: Option<f32>,
     cached_battery_voltage_v: Option<f32>,
     cached_battery_remaining_mwh: Option<u32>,
+    sensor_errors: SensorErrorTracker,
 }
 
 /// Returns `true` when lazy driver/SDK initialization (NVML or PawnIO) should be attempted or retried.
@@ -535,15 +670,7 @@ impl Default for WindowsTelemetryBackend {
     }
 }
 
-type EcWmiPollResult = (
-    Option<usize>,
-    Vec<u32>,
-    Vec<u32>,
-    Option<f32>,
-    Option<f32>,
-    Option<f32>,
-    Option<u32>,
-);
+type EcWmiPollResult = EcWmiPollOutcome;
 
 impl WindowsTelemetryBackend {
     pub fn new() -> Self {
@@ -588,6 +715,7 @@ impl WindowsTelemetryBackend {
                 cached_battery_rate_w: None,
                 cached_battery_voltage_v: None,
                 cached_battery_remaining_mwh: None,
+                sensor_errors: SensorErrorTracker::default(),
             }),
         }
     }
@@ -641,8 +769,11 @@ impl WindowsTelemetryBackend {
         let mut fan_max_rpms = cached_fan_max_rpms.to_vec();
         let mut fan_rpms = Vec::new();
         let mut chassis_temp_c = None;
+        let mut wmi_bios_err = None;
+        let mut fan_rpm_err = None;
+        let mut chassis_err = None;
 
-        if let Ok((fc, max_rpms, rpms, temp)) = HpWmiBios::with_cached(|bios| {
+        match HpWmiBios::with_cached(|bios| {
             // Read fan count & table from 0x2F (NOT 0x10, because 0x10 arms HP firmware's
             // 120-second user-defined fan timer on Victus S / OMEN boards!).
             let (count, resolved_max) = if let (Some(c), false) =
@@ -672,62 +803,108 @@ impl WindowsTelemetryBackend {
             };
 
             let mut current_rpms = Vec::new();
+            let mut local_fan_err = None;
             if count > 0 {
-                if let Ok(resp) = bios.execute(0x20008, 0x2D, &[0u8; 4], OutputSize::Size128) {
-                    if resp.return_code == 0 {
+                match bios.execute(0x20008, 0x2D, &[0u8; 4], OutputSize::Size128) {
+                    Ok(resp) if resp.return_code == 0 => {
                         for &raw in resp.data.iter().take(count) {
                             current_rpms.push(u32::from(raw) * 100);
                         }
+                        if current_rpms.is_empty() {
+                            local_fan_err = Some("0x2D returned empty RPM array".to_string());
+                        }
+                    }
+                    Ok(resp) => {
+                        local_fan_err = Some(format!("0x2D rc={}", resp.return_code));
+                    }
+                    Err(err) => {
+                        local_fan_err = Some(format!("0x2D error: {err}"));
                     }
                 }
             }
 
             // EC 0x23 reports the board Chassis / IR thermal sensor, NOT CPU die temp.
-            let ch_temp = bios
-                .execute(0x20008, 0x23, &[0u8; 4], OutputSize::Size4)
-                .ok()
-                .filter(|r| r.return_code == 0 && !r.data.is_empty())
-                .map(|r| r.data[0] as f32)
-                .filter(|t| (15.0..=115.0).contains(t));
+            let (ch_temp, local_ch_err) =
+                match bios.execute(0x20008, 0x23, &[0u8; 4], OutputSize::Size4) {
+                    Ok(r) if r.return_code == 0 && !r.data.is_empty() => {
+                        let raw = r.data[0] as f32;
+                        if (15.0..=115.0).contains(&raw) {
+                            (Some(raw), None)
+                        } else {
+                            (None, Some(format!("0x23 out-of-range reading: {raw}C")))
+                        }
+                    }
+                    Ok(r) if r.return_code != 0 => {
+                        (None, Some(format!("0x23 rc={}", r.return_code)))
+                    }
+                    Ok(_) => (None, Some("0x23 returned empty data".to_string())),
+                    Err(err) => (None, Some(format!("0x23 error: {err}"))),
+                };
 
-            Ok((count, resolved_max, current_rpms, ch_temp))
+            Ok((
+                count,
+                resolved_max,
+                current_rpms,
+                ch_temp,
+                local_fan_err,
+                local_ch_err,
+            ))
         }) {
-            fan_count = Some(fc);
-            fan_max_rpms = max_rpms;
-            fan_rpms = rpms;
-            chassis_temp_c = temp;
+            Ok((fc, max_rpms, rpms, temp, local_fan_err, local_ch_err)) => {
+                fan_count = Some(fc);
+                fan_max_rpms = max_rpms;
+                fan_rpms = rpms;
+                chassis_temp_c = temp;
+                fan_rpm_err = local_fan_err;
+                chassis_err = local_ch_err;
+            }
+            Err(err) => {
+                wmi_bios_err = Some(err.to_string());
+            }
         }
 
         let mut battery_rate_w = None;
         let mut battery_voltage_v = None;
         let mut battery_remaining_mwh = None;
+        let mut battery_wmi_err = None;
 
-        let _ = WmiConnection::with_cached_root_wmi(|wmi| {
-            if let Ok(rows) = wmi.query(
+        match WmiConnection::with_cached_root_wmi(|wmi| {
+            match wmi.query(
                 "SELECT ChargeRate, DischargeRate, Voltage, RemainingCapacity FROM BatteryStatus",
             ) {
-                if let Some(row) = rows.into_iter().next() {
-                    let charge_mw = get_u32(&row, "ChargeRate").unwrap_or(0);
-                    let discharge_mw = get_u32(&row, "DischargeRate").unwrap_or(0);
-                    battery_rate_w = if charge_mw > 0 && charge_mw < 500_000 {
-                        Some(charge_mw as f32 / 1000.0)
-                    } else if discharge_mw > 0 && discharge_mw < 500_000 {
-                        Some(-(discharge_mw as f32 / 1000.0))
+                Ok(rows) => {
+                    if let Some(row) = rows.into_iter().next() {
+                        let charge_mw = get_u32(&row, "ChargeRate").unwrap_or(0);
+                        let discharge_mw = get_u32(&row, "DischargeRate").unwrap_or(0);
+                        battery_rate_w = if charge_mw > 0 && charge_mw < 500_000 {
+                            Some(charge_mw as f32 / 1000.0)
+                        } else if discharge_mw > 0 && discharge_mw < 500_000 {
+                            Some(-(discharge_mw as f32 / 1000.0))
+                        } else {
+                            Some(0.0)
+                        };
+                        battery_voltage_v = get_u32(&row, "Voltage")
+                            .filter(|&mv| mv > 0 && mv < 50_000)
+                            .map(|mv| mv as f32 / 1000.0);
+                        battery_remaining_mwh =
+                            get_u32(&row, "RemainingCapacity").filter(|&c| c > 0 && c < 1_000_000);
+                        Ok(())
                     } else {
-                        Some(0.0)
-                    };
-                    battery_voltage_v = get_u32(&row, "Voltage")
-                        .filter(|&mv| mv > 0 && mv < 50_000)
-                        .map(|mv| mv as f32 / 1000.0);
-                    battery_remaining_mwh =
-                        get_u32(&row, "RemainingCapacity").filter(|&c| c > 0 && c < 1_000_000);
+                        Err(omvix_core::OmvixError::WmiUnavailable(
+                            "BatteryStatus returned no rows".to_string(),
+                        ))
+                    }
                 }
+                Err(err) => Err(err),
             }
+        }) {
+            Ok(()) => {}
+            Err(err) => {
+                battery_wmi_err = Some(err.to_string());
+            }
+        }
 
-            Ok(())
-        });
-
-        (
+        EcWmiPollOutcome {
             fan_count,
             fan_max_rpms,
             fan_rpms,
@@ -735,7 +912,11 @@ impl WindowsTelemetryBackend {
             battery_rate_w,
             battery_voltage_v,
             battery_remaining_mwh,
-        )
+            wmi_bios_err,
+            fan_rpm_err,
+            chassis_err,
+            battery_wmi_err,
+        }
     }
 }
 
@@ -745,10 +926,12 @@ impl WindowsTelemetryBackend {
     /// - `include_heavy_io == false`: skips disk and network interface refreshes when hidden in tray.
     /// - `allow_nvml == false`: avoids initializing or polling NVML while hidden on battery so an
     ///   idle Optimus dGPU stays asleep in D3cold.
+    /// - `relaxed_ec_poll == true`: stretches EC/WMI polling from 1000 ms to 2500 ms when hidden and cool.
     pub fn read_telemetry_with_options(
         &self,
         include_heavy_io: bool,
         allow_nvml: bool,
+        relaxed_ec_poll: bool,
     ) -> Result<TelemetrySnapshot> {
         // Prepare slow/sleep operations outside the TelemetryState mutex.
         let (sleep_needed, try_pawnio, cached_devinst, cached_pnp_valid, try_nvml_pre) = {
@@ -961,8 +1144,16 @@ impl WindowsTelemetryBackend {
             let ram_total_gb = Some(guard.sys.total_memory() as f32 / (1024.0 * 1024.0 * 1024.0));
             let ram_used_gb = Some(guard.sys.used_memory() as f32 / (1024.0 * 1024.0 * 1024.0));
 
+            let emi_active = guard.emi.is_some();
+            let pawnio_active = guard.pawnio.is_some();
             let cpu_power_w = guard.emi.as_mut().and_then(|e| e.sample_cpu_power_w());
             let cpu_temp_c = guard.pawnio.as_mut().and_then(|p| p.read_package_temp_c());
+            guard
+                .sensor_errors
+                .record_emi(emi_active, cpu_power_w.is_some());
+            guard
+                .sensor_errors
+                .record_pawnio(pawnio_active, cpu_temp_c.is_some());
 
             let pnp_state = fresh_pnp_state;
             let gpu_out = match pnp_state {
@@ -1075,7 +1266,7 @@ impl WindowsTelemetryBackend {
 
             let need_ec_poll = guard
                 .last_ec_poll
-                .is_none_or(|t| t.elapsed() >= EC_POLL_INTERVAL);
+                .is_none_or(|t| t.elapsed() >= ec_poll_interval(relaxed_ec_poll));
             if need_ec_poll {
                 guard.last_ec_poll = Some(Instant::now());
             }
@@ -1124,45 +1315,62 @@ impl WindowsTelemetryBackend {
             battery_voltage_v,
             battery_remaining_mwh,
         ) = if need_ec_poll {
-            let (fc, max_rpms, rpms, ch_temp_c, rate_w, volt_v, rem_mwh) =
-                Self::poll_ec_and_wmi_tier(cached_fc, &cached_max_rpms);
+            let outcome = Self::poll_ec_and_wmi_tier(cached_fc, &cached_max_rpms);
 
             if let Ok(mut guard) = self.state.lock() {
                 guard.last_ec_poll = Some(Instant::now());
-                if fc.is_some() {
-                    guard.fan_count = fc;
+                guard
+                    .sensor_errors
+                    .record_wmi_bios(outcome.wmi_bios_err.clone().map_or(Ok(()), Err));
+                if outcome.wmi_bios_err.is_none() {
+                    guard
+                        .sensor_errors
+                        .record_fan_rpm(outcome.fan_rpm_err.clone().map_or(Ok(()), Err));
+                    guard
+                        .sensor_errors
+                        .record_chassis_temp(outcome.chassis_err.clone().map_or(Ok(()), Err));
                 }
-                if !max_rpms.is_empty() {
-                    guard.fan_max_rpms = max_rpms.clone();
+                guard
+                    .sensor_errors
+                    .record_battery_wmi(outcome.battery_wmi_err.clone().map_or(Ok(()), Err));
+                if outcome.fan_count.is_some() {
+                    guard.fan_count = outcome.fan_count;
                 }
-                if !rpms.is_empty() {
-                    guard.cached_fan_rpms = rpms.clone();
+                if !outcome.fan_max_rpms.is_empty() {
+                    guard.fan_max_rpms = outcome.fan_max_rpms.clone();
                 }
-                if ch_temp_c.is_some() {
-                    guard.cached_chassis_temp_c = ch_temp_c;
+                if !outcome.fan_rpms.is_empty() {
+                    guard.cached_fan_rpms = outcome.fan_rpms.clone();
                 }
-                if rate_w.is_some() {
-                    guard.cached_battery_rate_w = rate_w;
+                if outcome.chassis_temp_c.is_some() {
+                    guard.cached_chassis_temp_c = outcome.chassis_temp_c;
                 }
-                if volt_v.is_some() {
-                    guard.cached_battery_voltage_v = volt_v;
+                if outcome.battery_rate_w.is_some() {
+                    guard.cached_battery_rate_w = outcome.battery_rate_w;
                 }
-                if rem_mwh.is_some() {
-                    guard.cached_battery_remaining_mwh = rem_mwh;
+                if outcome.battery_voltage_v.is_some() {
+                    guard.cached_battery_voltage_v = outcome.battery_voltage_v;
+                }
+                if outcome.battery_remaining_mwh.is_some() {
+                    guard.cached_battery_remaining_mwh = outcome.battery_remaining_mwh;
                 }
             }
 
             (
-                if rpms.is_empty() { cached_rpms } else { rpms },
-                if max_rpms.is_empty() {
+                if outcome.fan_rpms.is_empty() {
+                    cached_rpms
+                } else {
+                    outcome.fan_rpms
+                },
+                if outcome.fan_max_rpms.is_empty() {
                     cached_max_rpms
                 } else {
-                    max_rpms
+                    outcome.fan_max_rpms
                 },
-                ch_temp_c.or(cached_chassis_temp),
-                rate_w.or(cached_bat_rate),
-                volt_v.or(cached_bat_v),
-                rem_mwh.or(cached_bat_rem),
+                outcome.chassis_temp_c.or(cached_chassis_temp),
+                outcome.battery_rate_w.or(cached_bat_rate),
+                outcome.battery_voltage_v.or(cached_bat_v),
+                outcome.battery_remaining_mwh.or(cached_bat_rem),
             )
         } else {
             (
@@ -1228,7 +1436,7 @@ impl WindowsTelemetryBackend {
 
 impl TelemetryBackend for WindowsTelemetryBackend {
     fn read_telemetry(&self) -> Result<TelemetrySnapshot> {
-        self.read_telemetry_with_options(true, true)
+        self.read_telemetry_with_options(true, true, false)
     }
 }
 
@@ -1512,6 +1720,41 @@ mod tests {
         assert_eq!(
             smoother.recommended_nvml_poll_interval(false),
             Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn ec_poll_interval_stretches_only_when_relaxed() {
+        assert_eq!(ec_poll_interval(false), Duration::from_millis(1000));
+        assert_eq!(ec_poll_interval(true), Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn sensor_error_tracker_is_edge_triggered() {
+        let mut slot = None;
+        assert_eq!(
+            SensorErrorTracker::update_slot(&mut slot, Ok(())),
+            SensorTransition::NoChange
+        );
+        assert_eq!(
+            SensorErrorTracker::update_slot(&mut slot, Err("0x2D rc=5".to_string())),
+            SensorTransition::Failed("0x2D rc=5".to_string())
+        );
+        assert_eq!(
+            SensorErrorTracker::update_slot(&mut slot, Err("0x2D rc=5".to_string())),
+            SensorTransition::NoChange
+        );
+        assert_eq!(
+            SensorErrorTracker::update_slot(&mut slot, Err("0x2D rc=6".to_string())),
+            SensorTransition::Failed("0x2D rc=6".to_string())
+        );
+        assert_eq!(
+            SensorErrorTracker::update_slot(&mut slot, Ok(())),
+            SensorTransition::Recovered
+        );
+        assert_eq!(
+            SensorErrorTracker::update_slot(&mut slot, Ok(())),
+            SensorTransition::NoChange
         );
     }
 }

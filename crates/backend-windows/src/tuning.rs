@@ -108,6 +108,14 @@ impl WindowsCpuTuningBackend {
 
 impl CpuTuningBackend for WindowsCpuTuningBackend {
     fn set_cpu_boost_mode(&self, mode: CpuBoostMode) -> Result<()> {
+        if self.read_cpu_boost_mode().ok() == Some(mode) {
+            tracing::debug!(
+                ?mode,
+                "CPU Turbo Boost mode already active; skipping power plan write"
+            );
+            return Ok(());
+        }
+
         let idx = match mode {
             CpuBoostMode::Disabled => 0u32,
             CpuBoostMode::Enabled => 1u32,

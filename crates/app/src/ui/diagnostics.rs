@@ -158,6 +158,20 @@ pub fn render(
                         diag.wmi_hpqbintm_available, diag.wmi_hpqbevnt_available
                     ));
                     ui.end_row();
+
+                    ui.label(i18n.t("diagnostics.fast_startup"));
+                    match diag.security.hiberboot_enabled {
+                        Some(true) => {
+                            status_badge(ui, i18n.t("diagnostics.fast_startup_enabled"), warn_c);
+                        }
+                        Some(false) => {
+                            status_badge(ui, i18n.t("diagnostics.fast_startup_disabled"), ok_c);
+                        }
+                        None => {
+                            ui.weak(i18n.t("diagnostics.fast_startup_unknown"));
+                        }
+                    }
+                    ui.end_row();
                 });
 
             if let Some(err) = &diag.wmi_error {

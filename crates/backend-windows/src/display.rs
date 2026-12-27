@@ -221,6 +221,18 @@ impl DisplayBackend for WindowsDisplayBackend {
     }
 
     fn set_refresh_rate(&self, hz: u32) -> Result<()> {
+        if self
+            .get_display_mode()
+            .ok()
+            .is_some_and(|m| m.current_hz == hz)
+        {
+            tracing::debug!(
+                hz,
+                "Display refresh rate already matches target; skipping ChangeDisplaySettingsExW"
+            );
+            return Ok(());
+        }
+
         let resolved = Self::resolve_target_display_wide();
         let dev_ptr = match resolved.as_ref() {
             Some((wide, _, _)) => PCWSTR(wide.as_ptr()),

@@ -14,7 +14,7 @@ impl WindowsKeyboardBackend {
         Self
     }
 
-    fn scale_color(c: RgbColor, brightness_pct: u8) -> (u8, u8, u8) {
+    pub(crate) fn scale_color(c: RgbColor, brightness_pct: u8) -> (u8, u8, u8) {
         let factor = brightness_pct.clamp(0, 100) as f32 / 100.0;
         (
             (c.r as f32 * factor).round().clamp(0.0, 255.0) as u8,

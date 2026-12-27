@@ -184,21 +184,8 @@ impl BatteryServiceConfig {
                     parent.display()
                 )));
             }
-            fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("toml.tmp");
-        if is_reparse_point(&tmp) {
-            return Err(OmvixError::PermissionDenied(format!(
-                "Refusing to write temp config over reparse point: {}",
-                tmp.display()
-            )));
-        }
-        fs::write(&tmp, raw)?;
-        if let Err(err) = while_in_use(|| fs::rename(&tmp, path)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err.into());
-        }
-        Ok(())
+        omvix_core::write_bytes_atomically(path, raw.as_bytes())
     }
 }
 
@@ -1021,8 +1008,19 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_daemon_loop(&rx)))
     {
         Ok(c) => c,
-        Err(_) => {
-            daemon_log("OmvixBatteryService panicked inside run_daemon_loop; reporting stopped");
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                *s
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.as_str()
+            } else {
+                "non-string panic payload"
+            };
+            daemon_log(&format!(
+                "PANIC: OmvixBatteryService panicked inside run_daemon_loop (version={}, pid={}): {msg}",
+                env!("CARGO_PKG_VERSION"),
+                std::process::id()
+            ));
             1
         }
     };
@@ -1058,8 +1056,21 @@ fn run_daemon_loop(rx: &Receiver<DaemonEvent>) -> u32 {
     let (init_ac, init_pct) = crate::telemetry::read_fast_battery_ac_and_pct();
     let (init_fw, init_raw) = battery_be.read_firmware_charge_mode();
     let init_travel = svc_cfg.is_travel_charge_active(chrono::Utc::now().timestamp());
+    let identity = crate::system_info::collect_system_identity().ok();
+    let hiberboot_enabled = crate::system_info::read_hiberboot_enabled();
+    let exe_str = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
     daemon_log(&format!(
-        "OmvixBatteryService started (enabled={}, stop={}%, start={}%, mode={:?}, hold_when_shutdown={}, off_min={}%, travel={}, bat={}, ac={}, fw={:?}[{}])",
+        "Startup environment: version={}, pid={}, exe=\"{}\", os=\"{}\", model=\"{}\", board_id=\"{}\", bios=\"{}\", hiberboot_enabled={}, enabled={}, stop={}%, start={}%, mode={:?}, hold_when_shutdown={}, off_min={}%, travel={}, bat={}, ac={}, fw={:?}[{}]",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        exe_str,
+        identity.as_ref().map_or("unknown", |i| i.os_name.as_str()),
+        identity.as_ref().map_or("unknown", |i| i.model.as_str()),
+        identity.as_ref().map_or("unknown", |i| i.board_id.as_str()),
+        identity.as_ref().map_or("unknown", |i| i.bios_version.as_str()),
+        fmt_opt_bool(hiberboot_enabled),
         svc_cfg.enabled,
         svc_cfg.stop_threshold_pct,
         svc_cfg.start_threshold_pct,
