@@ -22,7 +22,8 @@ struct BatteryWmiMetrics {
 
 /// Decodes HP WMI `0x2B` (`GBCC`) response bytes into `BatteryChargeMode`.
 ///
-/// Verified against live `8C99` BIOS `F.19` returning `04 FF 01 00` when `Inhibit` is active,
+/// Verified against live `8C99` BIOS `F.19` returning `00 FF 01 00` (`Auto`),
+/// `03 FF 01 00` (`Hold`), and `04 FF 01 00` (`Inhibit`),
 /// as well as standard OMEN/Victus `0x0500` / `0x0300` status words.
 pub fn decode_charge_mode(data: &[u8]) -> BatteryChargeMode {
     if data.len() < 2 {
@@ -271,6 +272,14 @@ mod tests {
         assert_eq!(
             decode_charge_mode(&[0x04, 0xFF, 0x01, 0x00]),
             BatteryChargeMode::Inhibit
+        );
+        assert_eq!(
+            decode_charge_mode(&[0x03, 0xFF, 0x01, 0x00]),
+            BatteryChargeMode::Hold
+        );
+        assert_eq!(
+            decode_charge_mode(&[0x00, 0xFF, 0x01, 0x00]),
+            BatteryChargeMode::Auto
         );
         assert_eq!(
             decode_charge_mode(&[0x00, 0x05, 0x00, 0x00]),

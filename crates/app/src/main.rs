@@ -831,10 +831,12 @@ fn install_fan_safety_panic_hook(
                 && !PANIC_RECOVERY_RUNNING.swap(true, Ordering::SeqCst)
             {
                 let (tx, rx) = mpsc::channel();
-                let _ = thread::spawn(move || {
-                    let res = omvix_windows::thermal_fan::restore_fan_auto_fresh_wmi();
-                    let _ = tx.send(res);
-                });
+                let _ = thread::Builder::new()
+                    .name("panic-fan-restore".to_string())
+                    .spawn(move || {
+                        let res = omvix_windows::thermal_fan::restore_fan_auto_fresh_wmi();
+                        let _ = tx.send(res);
+                    });
                 match rx.recv_timeout(Duration::from_secs(2)) {
                     Ok(Ok(())) => {
                         tracing::warn!("Panic safety hook restored BIOS Auto fan control");
@@ -1180,6 +1182,7 @@ struct OmvixApp {
     last_seen_autostart_sync_rev: u64,
     pending_osd: Option<PendingOsd>,
     window_visible: Arc<AtomicBool>,
+    prev_ui_visible: bool,
     hwnd_atomic: Arc<AtomicIsize>,
     force_quit: Arc<AtomicBool>,
     clean_quit_started: Arc<AtomicBool>,
@@ -1274,87 +1277,93 @@ impl OmvixApp {
         let _worker_clone_for_tray = worker_command_proxy(&worker);
         let (tray_action_tx, tray_action_rx) = mpsc::channel::<TrayAction>();
         TrayController::install_event_handlers(tray_action_tx);
-        thread::spawn(move || {
-            while let Ok(action) = tray_action_rx.recv() {
-                match action {
-                    TrayAction::ShowAndFocus => {
-                        tray_vis.store(true, Ordering::SeqCst);
-                        win32_show_async(tray_hwnd.load(Ordering::SeqCst));
-                        let _ = tray_tx.send(AppSignal::ShowAndFocus);
-                        wake_ctx.request_repaint();
-                    }
-                    TrayAction::ToggleWindow => {
-                        if tray_vis.load(Ordering::SeqCst) {
-                            tray_vis.store(false, Ordering::SeqCst);
-                            let _ = tray_tx.send(AppSignal::RequestHide);
-                        } else {
+        let _ = thread::Builder::new()
+            .name("tray-dispatch".to_string())
+            .spawn(move || {
+                while let Ok(action) = tray_action_rx.recv() {
+                    match action {
+                        TrayAction::ShowAndFocus => {
                             tray_vis.store(true, Ordering::SeqCst);
                             win32_show_async(tray_hwnd.load(Ordering::SeqCst));
-                            let _ = tray_tx.send(AppSignal::SyncVisibility(true));
+                            let _ = tray_tx.send(AppSignal::ShowAndFocus);
+                            wake_ctx.request_repaint();
                         }
-                        wake_ctx.request_repaint();
-                    }
-                    TrayAction::ToggleOverlay => {
-                        let _ = _worker_clone_for_tray.send(WorkerCommand::ToggleOverlay);
-                        wake_ctx.request_repaint();
-                    }
-                    TrayAction::SetPerformance(mode) => {
-                        let _ =
-                            _worker_clone_for_tray.send(WorkerCommand::SetPerformanceMode(mode));
-                        let _ = tray_tx.send(AppSignal::TrayPerfChanged(mode));
-                        wake_ctx.request_repaint();
-                    }
-                    TrayAction::SetFan(mode) => {
-                        let _ = _worker_clone_for_tray.send(WorkerCommand::SetFanMode {
-                            mode,
-                            gpu_mode: Some(mode),
-                            manual_speed_pct: None,
-                            gpu_manual_speed_pct: None,
-                        });
-                        let _ = tray_tx.send(AppSignal::TrayFanChanged(mode));
-                        wake_ctx.request_repaint();
-                    }
-                    TrayAction::ApplyBatteryPreset {
-                        enabled,
-                        stop_pct,
-                        start_pct,
-                    } => {
-                        let _ = tray_tx.send(AppSignal::TrayBatteryPreset {
+                        TrayAction::ToggleWindow => {
+                            if tray_vis.load(Ordering::SeqCst) {
+                                tray_vis.store(false, Ordering::SeqCst);
+                                let _ = tray_tx.send(AppSignal::RequestHide);
+                            } else {
+                                tray_vis.store(true, Ordering::SeqCst);
+                                win32_show_async(tray_hwnd.load(Ordering::SeqCst));
+                                let _ = tray_tx.send(AppSignal::SyncVisibility(true));
+                            }
+                            wake_ctx.request_repaint();
+                        }
+                        TrayAction::ToggleOverlay => {
+                            let _ = _worker_clone_for_tray.send(WorkerCommand::ToggleOverlay);
+                            wake_ctx.request_repaint();
+                        }
+                        TrayAction::SetPerformance(mode) => {
+                            let _ = _worker_clone_for_tray
+                                .send(WorkerCommand::SetPerformanceMode(mode));
+                            let _ = tray_tx.send(AppSignal::TrayPerfChanged(mode));
+                            wake_ctx.request_repaint();
+                        }
+                        TrayAction::SetFan(mode) => {
+                            let _ = _worker_clone_for_tray.send(WorkerCommand::SetFanMode {
+                                mode,
+                                gpu_mode: Some(mode),
+                                manual_speed_pct: None,
+                                gpu_manual_speed_pct: None,
+                            });
+                            let _ = tray_tx.send(AppSignal::TrayFanChanged(mode));
+                            wake_ctx.request_repaint();
+                        }
+                        TrayAction::ApplyBatteryPreset {
                             enabled,
                             stop_pct,
                             start_pct,
-                        });
-                        wake_ctx.request_repaint();
-                    }
-                    TrayAction::Quit => {
-                        tracing::info!("Tray Quit action triggered");
-                        tray_force_quit.store(true, Ordering::SeqCst);
-                        let hwnd_raw = tray_hwnd.load(Ordering::SeqCst);
-                        let _ = tray_tx.send(AppSignal::QuitRequested);
-                        win32_post_close(hwnd_raw);
-                        wake_ctx.request_repaint();
+                        } => {
+                            let _ = tray_tx.send(AppSignal::TrayBatteryPreset {
+                                enabled,
+                                stop_pct,
+                                start_pct,
+                            });
+                            wake_ctx.request_repaint();
+                        }
+                        TrayAction::Quit => {
+                            tracing::info!("Tray Quit action triggered");
+                            tray_force_quit.store(true, Ordering::SeqCst);
+                            let hwnd_raw = tray_hwnd.load(Ordering::SeqCst);
+                            let _ = tray_tx.send(AppSignal::QuitRequested);
+                            win32_post_close(hwnd_raw);
+                            wake_ctx.request_repaint();
 
-                        let quit_started_chk = Arc::clone(&tray_quit_started);
-                        let wake_again = wake_ctx.clone();
-                        thread::spawn(move || {
-                            thread::sleep(Duration::from_millis(250));
-                            if !quit_started_chk.load(Ordering::SeqCst) {
-                                // Nudge hidden winit event loop async to process WM_CLOSE cleanly
-                                win32_show_async(hwnd_raw);
-                                win32_post_close(hwnd_raw);
-                                wake_again.request_repaint();
-                                thread::sleep(Duration::from_millis(4500));
-                            } else {
-                                thread::sleep(Duration::from_millis(4500));
-                            }
-                            tracing::warn!("Tray quit watchdog forcing clean process termination");
-                            std::process::exit(0);
-                        });
-                        return;
+                            let quit_started_chk = Arc::clone(&tray_quit_started);
+                            let wake_again = wake_ctx.clone();
+                            let _ = thread::Builder::new()
+                                .name("quit-watchdog".to_string())
+                                .spawn(move || {
+                                    thread::sleep(Duration::from_millis(250));
+                                    if !quit_started_chk.load(Ordering::SeqCst) {
+                                        // Nudge hidden winit event loop async to process WM_CLOSE cleanly
+                                        win32_show_async(hwnd_raw);
+                                        win32_post_close(hwnd_raw);
+                                        wake_again.request_repaint();
+                                        thread::sleep(Duration::from_millis(4500));
+                                    } else {
+                                        thread::sleep(Duration::from_millis(4500));
+                                    }
+                                    tracing::warn!(
+                                        "Tray quit watchdog forcing clean process termination"
+                                    );
+                                    std::process::exit(0);
+                                });
+                            return;
+                        }
                     }
                 }
-            }
-        });
+            });
 
         let dock_initial = if cfg.general.dock_bottom_right && initial_visible {
             2
@@ -1404,6 +1413,7 @@ impl OmvixApp {
             last_seen_autostart_sync_rev: 0,
             pending_osd: None,
             window_visible,
+            prev_ui_visible: initial_visible,
             hwnd_atomic,
             force_quit,
             clean_quit_started,
@@ -1795,6 +1805,7 @@ impl OmvixApp {
 
     fn finish_hide_main_window(&mut self, ctx: &egui::Context) {
         self.pending_hide_frames = 0;
+        self.prev_ui_visible = false;
         self.window_visible.store(false, Ordering::SeqCst);
         win32_set_visible(self.hwnd_atomic.load(Ordering::SeqCst), false);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -1805,6 +1816,7 @@ impl OmvixApp {
     }
 
     fn request_hide(&mut self, ctx: &egui::Context) {
+        self.prev_ui_visible = false;
         self.hotkeys_draft.capturing_shortcut = false;
         self.overlay_draft.capturing_shortcut = false;
         self.overlay_draft.capture_error = None;
@@ -1832,7 +1844,12 @@ impl OmvixApp {
 
     fn show_and_focus_window(&mut self, ctx: &egui::Context) {
         self.pending_hide_frames = 0;
+        let became_visible = !self.prev_ui_visible;
+        self.prev_ui_visible = true;
         self.window_visible.store(true, Ordering::SeqCst);
+        if became_visible {
+            self.send_cmd(WorkerCommand::PollExternalHardwareState);
+        }
         let hwnd = self.hwnd_atomic.load(Ordering::SeqCst);
         if self.cfg.general.dock_bottom_right {
             win32_dock_bottom_right(hwnd);
@@ -1891,7 +1908,7 @@ impl OmvixApp {
         self.send_cmd(WorkerCommand::LaunchCustomCommand { command: cmd, args });
     }
 
-    fn begin_quit(&mut self, ctx: &egui::Context) {
+    fn teardown_on_exit(&mut self) {
         if self.quitting {
             return;
         }
@@ -1899,15 +1916,6 @@ impl OmvixApp {
         self.pending_hide_frames = 0;
         self.tray_initialized.store(true, Ordering::Relaxed);
         let _ = self.tray.take();
-        if self.open_drawer.is_some() || win32_is_window(self.drawer_hwnd) {
-            if self.drawer_hwnd != 0 {
-                win32_set_visible(self.drawer_hwnd, false);
-            }
-            ctx.send_viewport_cmd_to(
-                egui::ViewportId::from_hash_of("omvix_drawer_viewport"),
-                egui::ViewportCommand::Close,
-            );
-        }
         self.open_drawer = None;
         self.reset_drawer_handles();
         self.force_quit.store(true, Ordering::SeqCst);
@@ -1932,6 +1940,22 @@ impl OmvixApp {
         if let Some(h) = &self.log_handle {
             h.flush();
         }
+    }
+
+    fn begin_quit(&mut self, ctx: &egui::Context) {
+        if self.quitting {
+            return;
+        }
+        if self.open_drawer.is_some() || win32_is_window(self.drawer_hwnd) {
+            if self.drawer_hwnd != 0 {
+                win32_set_visible(self.drawer_hwnd, false);
+            }
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::from_hash_of("omvix_drawer_viewport"),
+                egui::ViewportCommand::Close,
+            );
+        }
+        self.teardown_on_exit();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -2994,6 +3018,33 @@ impl eframe::App for OmvixApp {
                                                 if res.restore_defaults {
                                                     should_restore_defaults = true;
                                                 }
+                                                if let Some(level) = res.log_level_changed {
+                                                    if let Some(ref handle) = self.log_handle {
+                                                        handle.set_level(level);
+                                                    }
+                                                }
+                                                if let Some((max_mb, max_files)) =
+                                                    res.log_limits_changed
+                                                {
+                                                    if let Some(ref handle) = self.log_handle {
+                                                        handle.update_limits(max_mb, max_files);
+                                                    }
+                                                }
+                                                if res.clear_logs_requested {
+                                                    let clear_res =
+                                                        if let Some(ref handle) = self.log_handle {
+                                                            handle.clear()
+                                                        } else {
+                                                            omvix_core::clear_logs(
+                                                                &self.cfg.logging.resolved_dir(),
+                                                            )
+                                                        };
+                                                    if let Err(err) = clear_res {
+                                                        tracing::warn!(
+                                                            "Failed clearing logs: {err}"
+                                                        );
+                                                    }
+                                                }
                                             }
                                         },
                                     }
@@ -3145,6 +3196,12 @@ impl eframe::App for OmvixApp {
             .is_some_and(|t| t.elapsed() >= Duration::from_millis(400))
         {
             self.save_config();
+        }
+    }
+
+    fn on_exit(&mut self) {
+        if !self.quitting {
+            self.teardown_on_exit();
         }
     }
 }

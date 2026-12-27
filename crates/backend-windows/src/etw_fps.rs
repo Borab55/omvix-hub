@@ -333,7 +333,7 @@ impl EtwFpsMonitor {
         let handle_raw = consumer_handle.Value;
         let shared_bg = Arc::clone(&shared);
         let join = thread::Builder::new()
-            .name("omvix-etw-fps".to_string())
+            .name("etw-fps".to_string())
             .spawn(move || {
                 let handles = [PROCESSTRACE_HANDLE { Value: handle_raw }];
                 let res = unsafe { ProcessTrace(&handles, None, None) };

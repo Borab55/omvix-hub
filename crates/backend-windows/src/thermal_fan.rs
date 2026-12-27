@@ -112,25 +112,27 @@ impl WindowsThermalFanBackend {
             .lock()
             .map_err(|_| OmvixError::Config("Thermal WMI operation mutex poisoned".to_string()))?;
         let scheme = self.detect_scheme();
-        let (perf_mode, fallback_cpu, fallback_gpu, cached_max_levels, max_loaded) = self
-            .state
-            .lock()
-            .map(|g| {
-                (
-                    g.performance_mode,
-                    g.manual_speed_pct,
-                    g.gpu_manual_speed_pct,
-                    g.max_fan_levels,
-                    g.max_fan_levels_loaded,
-                )
-            })
-            .unwrap_or((
-                PerformanceMode::Balanced,
-                50,
-                50,
-                (DEFAULT_MAX_FAN_LEVEL, DEFAULT_MAX_FAN_LEVEL),
-                false,
-            ));
+        let (prev_mode, perf_mode, fallback_cpu, fallback_gpu, cached_max_levels, max_loaded) =
+            self.state
+                .lock()
+                .map(|g| {
+                    (
+                        g.fan_mode,
+                        g.performance_mode,
+                        g.manual_speed_pct,
+                        g.gpu_manual_speed_pct,
+                        g.max_fan_levels,
+                        g.max_fan_levels_loaded,
+                    )
+                })
+                .unwrap_or((
+                    FanMode::Auto,
+                    PerformanceMode::Balanced,
+                    50,
+                    50,
+                    (DEFAULT_MAX_FAN_LEVEL, DEFAULT_MAX_FAN_LEVEL),
+                    false,
+                ));
         let eff_cpu = cpu_speed_pct.or(Some(fallback_cpu));
         let eff_gpu = gpu_speed_pct.or(Some(fallback_gpu));
 
@@ -165,14 +167,26 @@ impl WindowsThermalFanBackend {
                 guard.gpu_manual_speed_pct = pct.clamp(0, 100);
             }
         }
-        tracing::info!(
-            ?mode,
-            ?cpu_speed_pct,
-            ?gpu_speed_pct,
-            allow_zero_rpm,
-            ?max_levels,
-            "Applied fan mode"
-        );
+        if prev_mode == FanMode::CustomCurve && mode == FanMode::CustomCurve {
+            tracing::debug!(
+                ?mode,
+                ?cpu_speed_pct,
+                ?gpu_speed_pct,
+                allow_zero_rpm,
+                ?max_levels,
+                "Applied custom curve fan step"
+            );
+        } else {
+            tracing::info!(
+                ?prev_mode,
+                ?mode,
+                ?cpu_speed_pct,
+                ?gpu_speed_pct,
+                allow_zero_rpm,
+                ?max_levels,
+                "Applied fan mode"
+            );
+        }
         Ok(())
     }
 

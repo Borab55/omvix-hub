@@ -7,8 +7,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-const MAX_MAIN_LOG_BYTES: usize = 512 * 1024;
-const MAX_ROTATED_LOG_FILES: usize = 2;
+const MAX_MAIN_LOG_BYTES: usize = 1024 * 1024;
+const MAX_ROTATED_LOG_FILES: usize = 3;
 
 const CRC32_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
@@ -362,6 +362,74 @@ pub fn redact_user_paths(input: &str) -> String {
     out
 }
 
+/// Replaces case-insensitive occurrences of `token` (when at least 3 chars) bounded by non-alphanumeric characters.
+fn replace_token_case_insensitive_bounded(input: &str, token: &str, replacement: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.chars().count() < 3 {
+        return input.to_string();
+    }
+    let needle_lower = trimmed.to_lowercase();
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    if needle_chars.is_empty() {
+        return input.to_string();
+    }
+
+    let chars: Vec<(usize, char)> = input.char_indices().collect();
+    let lower_chars: Vec<char> = chars
+        .iter()
+        .map(|(_, c)| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let mut matched = false;
+        if i + needle_chars.len() <= chars.len()
+            && lower_chars[i..i + needle_chars.len()] == needle_chars[..]
+        {
+            let prev_ok = i == 0 || !chars[i - 1].1.is_alphanumeric();
+            let next_idx = i + needle_chars.len();
+            let next_ok = next_idx >= chars.len() || !chars[next_idx].1.is_alphanumeric();
+            if prev_ok && next_ok {
+                out.push_str(replacement);
+                i = next_idx;
+                matched = true;
+            }
+        }
+        if !matched {
+            out.push(chars[i].1);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Redacts user profile directory paths plus caller-supplied username and computer name tokens.
+pub fn redact_sensitive_text_with_tokens(
+    input: &str,
+    username: Option<&str>,
+    computername: Option<&str>,
+) -> String {
+    let mut text = redact_user_paths(input);
+    if let Some(user) = username {
+        text = replace_token_case_insensitive_bounded(&text, user, "<USER>");
+    }
+    if let Some(host) = computername {
+        text = replace_token_case_insensitive_bounded(&text, host, "<HOST>");
+    }
+    text
+}
+
+/// Redacts user profile paths as well as the active session's `USERNAME`/`USER` and `COMPUTERNAME`/`HOSTNAME`.
+pub fn redact_sensitive_text(input: &str) -> String {
+    let username = std::env::var("USERNAME")
+        .ok()
+        .or_else(|| std::env::var("USER").ok());
+    let computername = std::env::var("COMPUTERNAME")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok());
+    redact_sensitive_text_with_tokens(input, username.as_deref(), computername.as_deref())
+}
+
 /// Reads up to the last `max_bytes` of a regular non-symlink UTF-8 file cleanly aligned to character and line boundaries.
 pub fn read_tail_utf8(path: &Path, max_bytes: usize) -> Option<String> {
     if crate::is_path_reparse_or_symlink(path) || crate::has_reparse_or_symlink_ancestor(path) {
@@ -407,6 +475,7 @@ pub struct SupportBundleInputs {
     pub app_version: String,
     pub config: AppConfig,
     pub diagnostics: Option<DiagnosticReport>,
+    pub runtime_summary_json: Option<String>,
     pub log_dir: PathBuf,
     pub crash_guard_path: Option<PathBuf>,
     pub extra_text_files: Vec<(String, PathBuf, usize)>,
@@ -429,7 +498,7 @@ pub fn build_support_bundle_zip(
     let clean_cfg = sanitize_config_for_support(&inputs.config);
     let cfg_toml = toml::to_string_pretty(&clean_cfg)
         .unwrap_or_else(|e| format!("# Failed serializing config: {e}\n"));
-    let cfg_redacted = redact_user_paths(&cfg_toml);
+    let cfg_redacted = redact_sensitive_text(&cfg_toml);
     zip.add_file("config_sanitized.toml", cfg_redacted.as_bytes());
     manifest.push("config_sanitized.toml");
 
@@ -437,7 +506,7 @@ pub fn build_support_bundle_zip(
         Some(report) => {
             let json = serde_json::to_string_pretty(report)
                 .unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}"));
-            let redacted = redact_user_paths(&json);
+            let redacted = redact_sensitive_text(&json);
             zip.add_file("diagnostics.json", redacted.as_bytes());
             manifest.push("diagnostics.json");
         }
@@ -450,9 +519,15 @@ pub fn build_support_bundle_zip(
         }
     }
 
+    if let Some(summary_raw) = &inputs.runtime_summary_json {
+        let redacted = redact_sensitive_text(summary_raw);
+        zip.add_file("runtime_summary.json", redacted.as_bytes());
+        manifest.push("runtime_summary.json");
+    }
+
     if let Some(cg_path) = &inputs.crash_guard_path {
         if let Some(cg_raw) = read_tail_utf8(cg_path, 64 * 1024) {
-            let redacted = redact_user_paths(&cg_raw);
+            let redacted = redact_sensitive_text(&cg_raw);
             zip.add_file("crash_guard.json", redacted.as_bytes());
             manifest.push("crash_guard.json");
         }
@@ -465,7 +540,7 @@ pub fn build_support_bundle_zip(
     {
         if let Some(file_name) = log_path.file_name().and_then(|n| n.to_str()) {
             if let Some(log_text) = read_tail_utf8(&log_path, MAX_MAIN_LOG_BYTES) {
-                let redacted = redact_user_paths(&log_text);
+                let redacted = redact_sensitive_text(&log_text);
                 let archive_name = format!("logs/{file_name}");
                 zip.add_file(&archive_name, redacted.as_bytes());
                 added_logs = true;
@@ -478,7 +553,7 @@ pub fn build_support_bundle_zip(
 
     for (archive_name, path, max_bytes) in &inputs.extra_text_files {
         if let Some(text) = read_tail_utf8(path, *max_bytes) {
-            let redacted = redact_user_paths(&text);
+            let redacted = redact_sensitive_text(&text);
             zip.add_file(archive_name, redacted.as_bytes());
             manifest.push(archive_name.as_str());
         }
@@ -488,7 +563,7 @@ pub fn build_support_bundle_zip(
         "Omvix Hub Support Bundle\r\n\
          Version: {}\r\n\
          Generated (UTC): {}\r\n\
-         Privacy: User profile directory names (X:\\Users\\...) and custom command targets/args are redacted.\r\n\
+         Privacy: User profile directory names, active username/computer name tokens, and custom command targets/args are redacted.\r\n\
          Included artifacts: {}\r\n",
         inputs.app_version,
         Utc::now().to_rfc3339(),
@@ -625,6 +700,7 @@ mod tests {
                 app_version: "0.5.0".to_string(),
                 config: AppConfig::default(),
                 diagnostics: None,
+                runtime_summary_json: None,
                 log_dir,
                 crash_guard_path: None,
                 extra_text_files: vec![("logs/svc.log".to_string(), extra_path, 64 * 1024)],
@@ -704,5 +780,74 @@ mod tests {
             redact_user_paths("/Users/Alice/Library/Logs/omvix.log"),
             "/Users/<USER>/Library/Logs/omvix.log"
         );
+    }
+
+    #[test]
+    fn redact_sensitive_text_masks_username_and_computername_with_boundaries() {
+        let input = "adapter metadata USER=ada Ada@DESKTOP-XYZ123 desktop-xyz123; path C:\\Users\\ada\\cfg.toml host=desktop-xyz123-other";
+        let out = redact_sensitive_text_with_tokens(input, Some("ada"), Some("DESKTOP-XYZ123"));
+        assert!(out.contains("adapter metadata"));
+        assert!(out.contains("USER=<USER>"));
+        assert!(out.contains("<USER>@<HOST>"));
+        assert!(out.contains(" <HOST>;"));
+        assert!(out.contains("C:\\Users\\<USER>\\cfg.toml"));
+        assert!(out.contains("host=<HOST>-other"));
+
+        // Short tokens (< 3 chars) must not be redacted globally.
+        let short = redact_sensitive_text_with_tokens("my id=ab cd", Some("ab"), Some("cd"));
+        assert_eq!(short, "my id=ab cd");
+    }
+
+    #[test]
+    fn support_bundle_includes_runtime_summary_and_extra_logs_redacted() {
+        let dir = unique_temp_dir("bundle_rich");
+        let log_dir = dir.join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(log_dir.join("omvix.log"), "active\n").unwrap();
+        fs::write(log_dir.join("omvix.1.log"), "rot1\n").unwrap();
+        fs::write(log_dir.join("omvix.2.log"), "rot2\n").unwrap();
+        fs::write(log_dir.join("omvix.3.log"), "rot3_excluded\n").unwrap();
+
+        let svc_old = dir.join("battery-service.log.old");
+        fs::write(&svc_old, "old svc log\n").unwrap();
+        let bat_hist = dir.join("battery_health_history.json");
+        fs::write(&bat_hist, "{\"records\":[]}\n").unwrap();
+
+        let out_zip = dir.join("support_rich.zip");
+        let summary = build_support_bundle_zip(
+            &out_zip,
+            &SupportBundleInputs {
+                app_version: "0.9.1".to_string(),
+                config: AppConfig::default(),
+                diagnostics: None,
+                runtime_summary_json: Some("{\"runtime_mode\":\"Installed\"}".to_string()),
+                log_dir,
+                crash_guard_path: None,
+                extra_text_files: vec![
+                    (
+                        "logs/battery-service.log.old".to_string(),
+                        svc_old,
+                        256 * 1024,
+                    ),
+                    (
+                        "battery_health_history.json".to_string(),
+                        bat_hist,
+                        128 * 1024,
+                    ),
+                ],
+            },
+        )
+        .expect("build rich zip");
+
+        // config + diagnostics + runtime_summary + 3 logs + svc.log.old + battery_health_history + README = 9
+        assert_eq!(summary.file_count, 9);
+        let raw_zip = String::from_utf8_lossy(&fs::read(&out_zip).unwrap()).into_owned();
+        assert!(raw_zip.contains("runtime_summary.json"));
+        assert!(raw_zip.contains("logs/omvix.2.log"));
+        assert!(!raw_zip.contains("logs/omvix.3.log"));
+        assert!(raw_zip.contains("logs/battery-service.log.old"));
+        assert!(raw_zip.contains("battery_health_history.json"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

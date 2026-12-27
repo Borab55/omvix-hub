@@ -179,63 +179,68 @@ where
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
 
-    let join = thread::spawn(move || {
-        let mut backoff = std::time::Duration::from_secs(2);
-        while !stop_flag.load(Ordering::SeqCst) {
-            let Ok(wmi) = WmiConnection::connect(r"root\WMI") else {
-                tracing::debug!("hpqBEvnt WMI listener could not connect to root\\WMI; retrying");
-                for _ in 0..(backoff.as_millis() / 200).max(1) {
-                    if stop_flag.load(Ordering::SeqCst) {
+    let join = thread::Builder::new()
+        .name("hp-wmi-events".to_string())
+        .spawn(move || {
+            let mut backoff = std::time::Duration::from_secs(2);
+            while !stop_flag.load(Ordering::SeqCst) {
+                let Ok(wmi) = WmiConnection::connect(r"root\WMI") else {
+                    tracing::debug!(
+                        "hpqBEvnt WMI listener could not connect to root\\WMI; retrying"
+                    );
+                    for _ in 0..(backoff.as_millis() / 200).max(1) {
+                        if stop_flag.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
+                    continue;
+                };
+                let Ok(enumerator) = wmi.exec_notification_query("SELECT * FROM hpqBEvnt") else {
+                    tracing::info!(
+                        "hpqBEvnt WMI subscription unavailable (requires Admin or unsupported)"
+                    );
+                    return;
+                };
+
+                backoff = std::time::Duration::from_secs(2);
+                tracing::info!("Started WMI hpqBEvnt hardware event listener");
+                while !stop_flag.load(Ordering::SeqCst) {
+                    let mut row: [Option<IWbemClassObject>; 1] = [None];
+                    let mut returned = 0u32;
+                    let hr = unsafe { enumerator.Next(1000, &mut row, &mut returned) };
+                    if hr.0 == WBEM_E_ACCESS_DENIED.0 {
+                        tracing::warn!("hpqBEvnt listener stopped due to WMI access denied");
                         return;
                     }
-                    thread::sleep(std::time::Duration::from_millis(200));
-                }
-                backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
-                continue;
-            };
-            let Ok(enumerator) = wmi.exec_notification_query("SELECT * FROM hpqBEvnt") else {
-                tracing::info!(
-                    "hpqBEvnt WMI subscription unavailable (requires Admin or unsupported)"
-                );
-                return;
-            };
-
-            backoff = std::time::Duration::from_secs(2);
-            tracing::info!("Started WMI hpqBEvnt hardware event listener");
-            while !stop_flag.load(Ordering::SeqCst) {
-                let mut row: [Option<IWbemClassObject>; 1] = [None];
-                let mut returned = 0u32;
-                let hr = unsafe { enumerator.Next(1000, &mut row, &mut returned) };
-                if hr.0 == WBEM_E_ACCESS_DENIED.0 {
-                    tracing::warn!("hpqBEvnt listener stopped due to WMI access denied");
-                    return;
-                }
-                if hr.is_err() {
-                    tracing::warn!(
-                        hresult = format_args!("0x{:08X}", hr.0 as u32),
-                        "hpqBEvnt WMI listener disconnected; will retry"
-                    );
-                    break;
-                }
-                if returned > 0 {
-                    if let Some(obj) = row[0].take() {
-                        let event_id = get_u32(&obj, "EventID").unwrap_or(0);
-                        let event_data = get_u32(&obj, "EventData").unwrap_or(0);
-                        tracing::debug!(event_id, event_data, "Received hpqBEvnt WMI event");
-                        if event_data == OMEN_KEY_EVENT_DATA {
-                            on_omen_key();
-                        } else {
-                            // TODO(hw-verify): Confirm exact HP WMI EventID/EventData codes
-                            // for Fn+backlight and other hardware switches across Victus/Omen
-                            // BIOS revisions. Until verified per model, any non-OMEN-key
-                            // hpqBEvnt event triggers a safe read-only state refresh.
-                            on_other_hw_event(event_id, event_data);
+                    if hr.is_err() {
+                        tracing::warn!(
+                            hresult = format_args!("0x{:08X}", hr.0 as u32),
+                            "hpqBEvnt WMI listener disconnected; will retry"
+                        );
+                        break;
+                    }
+                    if returned > 0 {
+                        if let Some(obj) = row[0].take() {
+                            let event_id = get_u32(&obj, "EventID").unwrap_or(0);
+                            let event_data = get_u32(&obj, "EventData").unwrap_or(0);
+                            tracing::debug!(event_id, event_data, "Received hpqBEvnt WMI event");
+                            if event_data == OMEN_KEY_EVENT_DATA {
+                                on_omen_key();
+                            } else {
+                                // TODO(hw-verify): Confirm exact HP WMI EventID/EventData codes
+                                // for Fn+backlight and other hardware switches across Victus/Omen
+                                // BIOS revisions. Until verified per model, any non-OMEN-key
+                                // hpqBEvnt event triggers a safe read-only state refresh.
+                                on_other_hw_event(event_id, event_data);
+                            }
                         }
                     }
                 }
             }
-        }
-    });
+        })
+        .expect("spawn hp-wmi-events thread");
 
     ListenerHandle {
         stop,
@@ -259,36 +264,42 @@ where
     let (tid_tx, tid_rx) = std::sync::mpsc::channel::<std::result::Result<u32, HotkeyBindError>>();
     let spec_owned = spec.to_string();
 
-    let join = thread::spawn(move || {
-        let tid = unsafe { GetCurrentThreadId() };
-        let reg_res = unsafe { RegisterHotKey(HWND::default(), 1, mods | MOD_NOREPEAT, vk) };
-        if let Err(err) = reg_res {
-            let classified =
-                classify_register_hotkey_hresult(&spec_owned, err.code().0, err.to_string());
-            let _ = tid_tx.send(Err(classified));
-            return;
-        }
-        let mut msg = MSG::default();
-        unsafe {
-            let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
-        }
-        let _ = tid_tx.send(Ok(tid));
-        tracing::info!(shortcut = %spec_owned, "Registered global toggle hotkey");
-
-        while !stop_flag.load(Ordering::SeqCst) {
-            let got = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
-            if got.0 <= 0 {
-                break;
+    let join = thread::Builder::new()
+        .name("global-hotkey".to_string())
+        .spawn(move || {
+            let tid = unsafe { GetCurrentThreadId() };
+            let reg_res = unsafe { RegisterHotKey(HWND::default(), 1, mods | MOD_NOREPEAT, vk) };
+            if let Err(err) = reg_res {
+                let classified =
+                    classify_register_hotkey_hresult(&spec_owned, err.code().0, err.to_string());
+                let _ = tid_tx.send(Err(classified));
+                return;
             }
-            if msg.message == WM_HOTKEY {
-                on_trigger();
+            let mut msg = MSG::default();
+            unsafe {
+                let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
             }
-        }
+            let _ = tid_tx.send(Ok(tid));
+            tracing::info!(shortcut = %spec_owned, "Registered global toggle hotkey");
 
-        unsafe {
-            let _ = UnregisterHotKey(HWND::default(), 1);
-        }
-    });
+            while !stop_flag.load(Ordering::SeqCst) {
+                let got = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
+                if got.0 <= 0 {
+                    break;
+                }
+                if msg.message == WM_HOTKEY {
+                    on_trigger();
+                }
+            }
+
+            unsafe {
+                let _ = UnregisterHotKey(HWND::default(), 1);
+            }
+        })
+        .map_err(|e| HotkeyBindError::OsError {
+            shortcut: spec.to_string(),
+            message: format!("Failed spawning global-hotkey thread: {e}"),
+        })?;
 
     let tid = tid_rx.recv().map_err(|e| HotkeyBindError::OsError {
         shortcut: spec.to_string(),

@@ -10,8 +10,8 @@ use crate::worker::{SharedState, WorkerCommand};
 use egui::{RichText, ScrollArea, Slider, Ui};
 use omvix_core::updater::GITHUB_RELEASES_PAGE_URL;
 use omvix_core::{
-    clear_logs, tail_logs, total_log_bytes, AppConfig, AppRuntimeMode, I18n, LogLevel,
-    UpdateSignatureStatus, UpdateUiStatus,
+    tail_logs, total_log_bytes, AppConfig, AppRuntimeMode, I18n, LogLevel, UpdateSignatureStatus,
+    UpdateUiStatus,
 };
 use std::path::PathBuf;
 
@@ -30,6 +30,9 @@ pub struct SettingsActions {
     pub dock_changed: bool,
     pub open_wizard: bool,
     pub restore_defaults: bool,
+    pub log_level_changed: Option<LogLevel>,
+    pub log_limits_changed: Option<(u32, usize)>,
+    pub clear_logs_requested: bool,
 }
 
 pub fn render(
@@ -46,6 +49,9 @@ pub fn render(
         dock_changed: false,
         open_wizard: false,
         restore_defaults: false,
+        log_level_changed: None,
+        log_limits_changed: None,
+        clear_logs_requested: false,
     };
     let theme_snapshot = cfg.general.custom_theme.clone();
     let ok_c = status_ok(&theme_snapshot);
@@ -333,6 +339,7 @@ pub fn render(
                             .changed()
                         {
                             on_save();
+                            actions.log_level_changed = Some(lvl);
                             on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
                         }
                     }
@@ -344,6 +351,8 @@ pub fn render(
                 ui.add(Slider::new(&mut cfg.logging.max_total_mb, 5..=100).suffix(" MB"));
             if control_committed(ui, "settings_log_max_mb", &log_resp) {
                 on_save();
+                actions.log_limits_changed =
+                    Some((cfg.logging.max_total_mb as u32, cfg.logging.max_files));
                 on_cmd(WorkerCommand::UpdateConfig(Box::new(cfg.clone())));
             }
         });
@@ -353,7 +362,7 @@ pub fn render(
                 open_folder_in_explorer(&log_dir);
             }
             if ui.button(i18n.t("logs.clear_logs")).clicked() {
-                let _ = clear_logs(&log_dir);
+                actions.clear_logs_requested = true;
                 draft.cached_log_bytes = None;
                 draft.cached_log_tail_at = None;
                 draft.cached_log_tail.clear();

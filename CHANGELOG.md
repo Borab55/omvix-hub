@@ -5,6 +5,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en.json/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-27
+
+### Added
+- **Live Logging Controls, Rich Diagnostics & Support Bundle (`omvix-core`, `omvix-windows`, `omvix-hub`, `locales`):**
+  - Added `tracing-subscriber`'s `tracing-log` feature and `reload::Layer` with `LogHandle::{set_level, update_limits, clear}` for restart-free log level, rotation limit, and log-clear updates directly from Settings.
+  - Enriched log format with `p<pid>:<thread>`, named persistent background threads (`worker`, `tray-dispatch`, `power-events`, `etw-fps`, `hp-wmi-events`, `global-hotkey`, `support-bundle`, `panic-fan-restore`, `quit-watchdog`), and added `app_version`, `pid`, `thread_name`, and `Backtrace::force_capture()` to the panic hook (plus panic payload extraction in `OmvixBatteryService`).
+  - Added structured startup environment summary banners in both `omvix.log` and `battery-service.log` including Windows Fast Startup (`HiberbootEnabled`), exposed `SecurityStatus::hiberboot_enabled` in the Diagnostics tab (`en`/`tr`), and surfaced previously silent `record_result`, GUI battery write/verify, and EC/WMI sensor errors via edge-triggered transitions.
+  - Expanded `support_bundle.zip` to include `runtime_summary.json`, `logs/battery-service.log.old`, `battery_health_history.json`, up to 3 rotated logs (1 MiB each), and boundary-checked `redact_sensitive_text` masking active `USERNAME` and `COMPUTERNAME` tokens alongside profile paths.
+
+### Changed
+- **Logging Spam & Hardware Wear Reduction (`omvix-core`, `omvix-windows`, `omvix-hub`):**
+  - Suppressed `wgpu`/`wgpu_hal`/`wgpu_core`/`naga` `WARN` spam in default `EnvFilter`, demoted routine `CustomCurve -> CustomCurve` fan ramp logs to `DEBUG`, and increased `LOG_FLUSH_INTERVAL` to `3s` while preserving immediate flush on `WARN`/`ERROR` via `MakeWriter::make_writer_for`.
+  - Stretched hidden external hardware polling (`poll_external_hw_state_step`) from `3s` (visible) to `60s` (hidden) with immediate refresh on window show, and added `relaxed_ec_poll` (`2500ms`) when hidden in tray with overlay off, `Auto` fans, no thermal guard, and cool temps.
+  - Added no-op guards to skip redundant keyboard RGB (`0x20009`), display refresh rate (`ChangeDisplaySettingsExW`), and CPU boost (`PowerWriteACValueIndex`/`PowerWriteDCValueIndex`) writes when hardware already matches.
+  - Skipped `poll_keep_alive_step` (and `crash_guard.json` write marking) when effective fan modes are `Auto` with Thermal Guard inactive, reset the keep-alive timer after manual/curve/guard fan writes, and switched `BatteryServiceConfig::save_to_path` to `omvix_core::write_bytes_atomically` (with Windows sharing-violation rename retries).
+
+### Fixed
+- **Clean Exit Teardown & Boot Update Delay (`omvix-hub`, `omvix-windows`):**
+  - Implemented `eframe::App::on_exit` (sharing `teardown_on_exit` with `begin_quit`) and `BackgroundWorker::drop` so Windows Start-Menu Shut Down / Restart exits cleanly stop the worker thread, flush logs, and record `clean_exit_at_unix` in `crash_guard.json`.
+  - Delayed the silent startup GitHub update check by `45s` (logging silent failures at `debug` instead of `warn`) to avoid noisy DNS errors while Wi-Fi reconnects after boot, and added live-verified `8C99` BIOS `F.19` `0x2B` decode assertions (`00 FF 01 00` = `Auto`, `03 FF 01 00` = `Hold`, `04 FF 01 00` = `Inhibit`).
+
 ## [0.9.1] - 2026-12-27
 
 ### Fixed

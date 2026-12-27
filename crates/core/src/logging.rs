@@ -117,7 +117,7 @@ pub fn default_log_dir() -> PathBuf {
     crate::portable::resolve_log_dir_for_exe(std::env::current_exe().ok().as_deref(), fallback)
 }
 
-const LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+const LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(3);
 const LOG_FLUSH_BYTES: usize = 4096;
 const LOG_ROTATE_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_ROTATE_FILES_CAP: usize = 32;
@@ -317,10 +317,8 @@ impl SizeRotatingWriter {
             let _ = guard.flush_inner();
         }
     }
-}
 
-impl Write for SizeRotatingWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    fn write_with_flush(&self, buf: &[u8], immediate_flush: bool) -> io::Result<usize> {
         let mut guard = self
             .inner
             .lock()
@@ -336,12 +334,91 @@ impl Write for SizeRotatingWriter {
         };
         guard.current_bytes = guard.current_bytes.saturating_add(written as u64);
         guard.buffered_since_flush = guard.buffered_since_flush.saturating_add(written);
-        if guard.buffered_since_flush >= LOG_FLUSH_BYTES
+        if immediate_flush
+            || guard.buffered_since_flush >= LOG_FLUSH_BYTES
             || guard.last_flush.elapsed() >= LOG_FLUSH_INTERVAL
         {
             let _ = guard.flush_inner();
         }
         Ok(written)
+    }
+
+    pub fn update_limits(&self, max_total_mb: u32, max_files: usize) {
+        if let Ok(mut guard) = self.inner.lock() {
+            let max_files = max_files.clamp(1, MAX_ROTATE_FILES_CAP);
+            let max_total_bytes =
+                u64::from(max_total_mb.clamp(1, 1024)).saturating_mul(1024 * 1024);
+            guard.max_files = max_files;
+            guard.max_bytes_per_file = (max_total_bytes / max_files as u64).max(1024);
+            for path in list_log_files(&guard.dir) {
+                if let Some(idx) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_prefix("omvix."))
+                    .and_then(|s| s.strip_suffix(".log"))
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    if idx >= max_files && !crate::is_path_reparse_or_symlink(&path) {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+            if guard.current_bytes > guard.max_bytes_per_file {
+                let _ = guard.rotate();
+            }
+        }
+    }
+
+    pub fn clear_all(&self) -> Result<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| crate::OmvixError::Config("log mutex poisoned".to_string()))?;
+        InnerWriter::reject_if_reparse(&guard.dir)?;
+        let _ = guard.flush_inner();
+        guard.file = None;
+        for path in list_log_files(&guard.dir) {
+            if crate::is_path_reparse_or_symlink(&path) {
+                continue;
+            }
+            if path.file_name().and_then(|n| n.to_str()) != Some("omvix.log") {
+                let _ = fs::remove_file(path);
+            }
+        }
+        let active_path = guard.dir.join("omvix.log");
+        InnerWriter::reject_if_reparse(&active_path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&active_path)?;
+        guard.file = Some(BufWriter::new(file));
+        guard.current_bytes = 0;
+        guard.buffered_since_flush = 0;
+        guard.last_rotate_failure = None;
+        guard.last_flush = Instant::now();
+        Ok(())
+    }
+}
+
+pub struct LevelAwareRotatingWriter {
+    writer: SizeRotatingWriter,
+    immediate_flush: bool,
+}
+
+impl Write for LevelAwareRotatingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.writer.write_with_flush(buf, self.immediate_flush)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+impl Write for SizeRotatingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write_with_flush(buf, false)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -354,10 +431,20 @@ impl Write for SizeRotatingWriter {
 }
 
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SizeRotatingWriter {
-    type Writer = SizeRotatingWriter;
+    type Writer = LevelAwareRotatingWriter;
 
     fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
+        LevelAwareRotatingWriter {
+            writer: self.clone(),
+            immediate_flush: false,
+        }
+    }
+
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        LevelAwareRotatingWriter {
+            writer: self.clone(),
+            immediate_flush: *meta.level() <= Level::WARN,
+        }
     }
 }
 
@@ -435,8 +522,17 @@ where
             Level::TRACE => "TRACE",
         };
         let target = event.metadata().target();
+        let pid = std::process::id();
+        let cur_thread = std::thread::current();
+        let thread_name = cur_thread
+            .name()
+            .filter(|n| !n.is_empty())
+            .unwrap_or("unnamed");
 
-        write!(writer, "{now} | {level} | {target} | ")?;
+        write!(
+            writer,
+            "{now} | {level} | p{pid}:{thread_name} | {target} | "
+        )?;
         let mut visitor = StreamingVisitor {
             writer: &mut writer,
             has_written_field: false,
@@ -450,15 +546,40 @@ where
     }
 }
 
+/// Returns the default `EnvFilter` directive suppressing verbose graphics/UI dependency spam.
+pub fn default_filter_directive(level: LogLevel) -> String {
+    format!(
+        "{},wgpu=error,wgpu_hal=error,wgpu_core=error,naga=error,eframe=warn,egui=warn",
+        level.as_filter_str()
+    )
+}
+
+pub(crate) fn build_env_filter(level: LogLevel) -> EnvFilter {
+    EnvFilter::new(default_filter_directive(level))
+}
+
 #[derive(Clone)]
 pub struct LogHandle {
     pub log_dir: PathBuf,
     writer: SizeRotatingWriter,
+    reload_handle: tracing_subscriber::reload::Handle<EnvFilter, tracing_subscriber::Registry>,
 }
 
 impl LogHandle {
     pub fn flush(&self) {
         self.writer.flush_all();
+    }
+
+    pub fn set_level(&self, level: LogLevel) {
+        let _ = self.reload_handle.reload(build_env_filter(level));
+    }
+
+    pub fn update_limits(&self, max_total_mb: u32, max_files: usize) {
+        self.writer.update_limits(max_total_mb, max_files);
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        self.writer.clear_all()
     }
 }
 
@@ -466,12 +587,9 @@ impl LogHandle {
 pub fn init_logging(config: &LogConfig, log_to_stderr: bool) -> Result<LogHandle> {
     let dir = config.resolved_dir();
     let writer = SizeRotatingWriter::from_config(config)?;
-    let filter_str = format!(
-        "{},wgpu=warn,wgpu_hal=error,wgpu_core=warn,eframe=warn,egui=warn",
-        config.level.as_filter_str()
-    );
     let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(filter_str));
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| build_env_filter(config.level));
+    let (filter_layer, reload_handle) = tracing_subscriber::reload::Layer::new(env_filter);
 
     let file_layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
@@ -484,13 +602,13 @@ pub fn init_logging(config: &LogConfig, log_to_stderr: bool) -> Result<LogHandle
             .event_format(OmvixLogFormatter)
             .with_writer(std::io::stderr);
         let _ = tracing_subscriber::registry()
-            .with(env_filter)
+            .with(filter_layer)
             .with(file_layer)
             .with(stderr_layer)
             .try_init();
     } else {
         let _ = tracing_subscriber::registry()
-            .with(env_filter)
+            .with(filter_layer)
             .with(file_layer)
             .try_init();
     }
@@ -499,6 +617,13 @@ pub fn init_logging(config: &LogConfig, log_to_stderr: bool) -> Result<LogHandle
     PANIC_HOOK_ONCE.call_once(|| {
         let previous_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |panic_info| {
+            let app_version = env!("CARGO_PKG_VERSION");
+            let pid = std::process::id();
+            let cur_thread = std::thread::current();
+            let thread_name = cur_thread
+                .name()
+                .filter(|n| !n.is_empty())
+                .unwrap_or("unnamed");
             let location = panic_info
                 .location()
                 .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
@@ -510,7 +635,15 @@ pub fn init_logging(config: &LogConfig, log_to_stderr: bool) -> Result<LogHandle
             } else {
                 "non-string panic payload".to_string()
             };
-            tracing::error!(target: "omvix::panic", location = %location, "PANIC: {payload}");
+            let backtrace = std::backtrace::Backtrace::force_capture();
+            tracing::error!(
+                target: "omvix::panic",
+                app_version,
+                pid,
+                thread_name,
+                location = %location,
+                "PANIC: {payload}\nBacktrace:\n{backtrace}"
+            );
             panic_writer.flush_all();
             previous_hook(panic_info);
         }));
@@ -519,6 +652,7 @@ pub fn init_logging(config: &LogConfig, log_to_stderr: bool) -> Result<LogHandle
     Ok(LogHandle {
         log_dir: dir,
         writer,
+        reload_handle,
     })
 }
 
@@ -690,6 +824,83 @@ mod tests {
             tail.iter().any(|l| l.contains("entry #159")),
             "latest entry missing from active log: {tail:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wgpu_hal_vulkan_warn_is_filtered_while_error_and_omvix_info_pass() {
+        let dir = unique_temp_dir("filter_wgpu");
+        let writer = SizeRotatingWriter::with_byte_limit(&dir, 64 * 1024, 2).expect("writer");
+        let (filter_layer, _reload) =
+            tracing_subscriber::reload::Layer::new(build_env_filter(LogLevel::Info));
+        let file_layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .event_format(OmvixLogFormatter)
+            .with_writer(writer.clone());
+        let subscriber = tracing_subscriber::registry()
+            .with(filter_layer)
+            .with(file_layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: "wgpu_hal::vulkan", "noisy vulkan warn");
+            tracing::warn!(target: "naga::front", "noisy naga warn");
+            tracing::error!(target: "wgpu_hal::vulkan", "real vulkan error");
+            tracing::info!(target: "omvix_hub", "normal app info");
+        });
+        writer.flush_all();
+
+        let content = fs::read_to_string(dir.join("omvix.log")).expect("read log");
+        assert!(!content.contains("noisy vulkan warn"));
+        assert!(!content.contains("noisy naga warn"));
+        assert!(content.contains("real vulkan error"));
+        assert!(content.contains("normal app info"));
+        assert!(content.contains(&format!("p{}:", std::process::id())));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_reload_filter_and_clear_and_update_limits_work() {
+        let dir = unique_temp_dir("live_controls");
+        let writer = SizeRotatingWriter::with_byte_limit(&dir, 8 * 1024, 4).expect("writer");
+        let (filter_layer, reload_handle) =
+            tracing_subscriber::reload::Layer::new(build_env_filter(LogLevel::Info));
+        let file_layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .event_format(OmvixLogFormatter)
+            .with_writer(writer.clone());
+        let subscriber = tracing_subscriber::registry()
+            .with(filter_layer)
+            .with(file_layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "omvix_hub", "hidden_at_info");
+            reload_handle
+                .reload(build_env_filter(LogLevel::Debug))
+                .expect("reload debug");
+            tracing::debug!(target: "omvix_hub", "visible_at_debug");
+        });
+        writer.flush_all();
+
+        let content = fs::read_to_string(dir.join("omvix.log")).expect("read log");
+        assert!(!content.contains("hidden_at_info"));
+        assert!(content.contains("visible_at_debug"));
+
+        // Create extra rotated files and verify update_limits prunes excess files.
+        fs::write(dir.join("omvix.1.log"), b"old1").unwrap();
+        fs::write(dir.join("omvix.2.log"), b"old2").unwrap();
+        fs::write(dir.join("omvix.3.log"), b"old3").unwrap();
+        writer.update_limits(10, 2);
+        assert!(dir.join("omvix.1.log").exists());
+        assert!(!dir.join("omvix.2.log").exists());
+        assert!(!dir.join("omvix.3.log").exists());
+
+        // Clear all truncates active file and removes rotated files cleanly.
+        writer.clear_all().expect("clear_all");
+        assert_eq!(total_log_bytes(&dir), 0);
+        assert_eq!(list_log_files(&dir).len(), 1);
+        assert_eq!(writer.inner.lock().unwrap().current_bytes, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

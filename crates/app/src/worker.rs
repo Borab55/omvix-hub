@@ -210,6 +210,7 @@ impl Default for SharedState {
                 vbs_status: None,
                 hvci_running: false,
                 pawn_io_installed: false,
+                hiberboot_enabled: None,
                 undervolt_note: String::new(),
             },
             conflict_services: Vec::new(),
@@ -399,21 +400,24 @@ impl BackgroundWorker {
         let alive_bg = Arc::clone(&alive);
         let tx_bg = tx.clone();
 
-        let join = thread::spawn(move || {
-            let _alive_guard = AliveDropGuard(alive_bg);
-            run_worker_loop(
-                initial_config,
-                state_bg,
-                rx,
-                tx_bg,
-                ctx,
-                window_visible,
-                initial_safe_mode,
-                crash_guard,
-                crash_guard_path,
-                hw_fan_override_active,
-            );
-        });
+        let join = thread::Builder::new()
+            .name("worker".to_string())
+            .spawn(move || {
+                let _alive_guard = AliveDropGuard(alive_bg);
+                run_worker_loop(
+                    initial_config,
+                    state_bg,
+                    rx,
+                    tx_bg,
+                    ctx,
+                    window_visible,
+                    initial_safe_mode,
+                    crash_guard,
+                    crash_guard_path,
+                    hw_fan_override_active,
+                );
+            })
+            .expect("spawn worker thread");
 
         Self {
             tx,
@@ -442,6 +446,15 @@ impl BackgroundWorker {
     pub fn shutdown(mut self) {
         let _ = self.tx.send(WorkerCommand::Shutdown);
         if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for BackgroundWorker {
+    fn drop(&mut self) {
+        if let Some(handle) = self.join.take() {
+            let _ = self.tx.send(WorkerCommand::Shutdown);
             let _ = handle.join();
         }
     }
@@ -503,6 +516,76 @@ fn should_run_keep_alive(
     bios_writes_allowed: bool,
 ) -> bool {
     keep_alive_enabled && !sensor_loss_active && bios_writes_allowed
+}
+
+fn external_hw_poll_interval(visible: bool) -> Duration {
+    if visible {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_secs(60)
+    }
+}
+
+fn should_use_relaxed_ec_poll(
+    visible: bool,
+    overlay_enabled: bool,
+    eff_cpu_fan_mode: FanMode,
+    eff_gpu_fan_mode: FanMode,
+    thermal_guard_active: bool,
+    snap: &TelemetrySnapshot,
+) -> bool {
+    let has_any_temp =
+        snap.cpu_temp_c.is_some() || snap.gpu_temp_c.is_some() || snap.chassis_temp_c.is_some();
+    !visible
+        && !overlay_enabled
+        && eff_cpu_fan_mode == FanMode::Auto
+        && eff_gpu_fan_mode == FanMode::Auto
+        && !thermal_guard_active
+        && has_any_temp
+        && snap.cpu_temp_c.is_none_or(|t| t < 75.0)
+        && snap.gpu_temp_c.is_none_or(|t| t < 72.0)
+        && snap.chassis_temp_c.is_none_or(|t| t < 48.0)
+}
+
+#[cfg(windows)]
+fn lighting_hw_matches(
+    candidate: &LightingConfig,
+    committed: &LightingConfig,
+    dimmed_by_auto: bool,
+    hw_state: Option<&omvix_core::KeyboardBacklightState>,
+) -> bool {
+    if dimmed_by_auto
+        || candidate.enabled != committed.enabled
+        || candidate.brightness_pct != committed.brightness_pct
+        || candidate.zones != committed.zones
+    {
+        return false;
+    }
+    let Some(hw) = hw_state else {
+        return true;
+    };
+    if hw.enabled != candidate.enabled {
+        return false;
+    }
+    if !candidate.enabled || hw.zones.is_empty() {
+        return true;
+    }
+    let factor = candidate.brightness_pct.clamp(0, 100) as f32 / 100.0;
+    for (idx, hw_color) in hw.zones.iter().take(4).enumerate() {
+        let target = candidate
+            .zones
+            .get(idx)
+            .copied()
+            .unwrap_or(candidate.zones[0]);
+        let er = (target.r as f32 * factor).round().clamp(0.0, 255.0) as u8;
+        let eg = (target.g as f32 * factor).round().clamp(0.0, 255.0) as u8;
+        let eb = (target.b as f32 * factor).round().clamp(0.0, 255.0) as u8;
+        if hw_color.r.abs_diff(er) > 1 || hw_color.g.abs_diff(eg) > 1 || hw_color.b.abs_diff(eb) > 1
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Evaluates R1 sensor-loss timeout and applies Auto fan fallback / user-mode restoration cleanly.
@@ -634,6 +717,7 @@ trait WorkerTelemetryBackend: TelemetryBackend {
         &self,
         _include_io_counters: bool,
         _allow_dgpu_wake: bool,
+        _relaxed_ec_poll: bool,
     ) -> Result<TelemetrySnapshot> {
         self.read_telemetry()
     }
@@ -724,11 +808,13 @@ impl WorkerTelemetryBackend for WindowsTelemetryBackend {
         &self,
         include_io_counters: bool,
         allow_dgpu_wake: bool,
+        relaxed_ec_poll: bool,
     ) -> Result<TelemetrySnapshot> {
         WindowsTelemetryBackend::read_telemetry_with_options(
             self,
             include_io_counters,
             allow_dgpu_wake,
+            relaxed_ec_poll,
         )
     }
 
@@ -869,6 +955,8 @@ struct WorkerEngine {
     hw_fan_override_active: Arc<AtomicBool>,
     system_suspended: bool,
     system_suspended_at: Option<Instant>,
+    fan_hw_write_since_keep_alive: bool,
+    last_gui_bat_write_error: Option<String>,
 }
 
 #[cfg(windows)]
@@ -1042,6 +1130,12 @@ fn run_worker_loop(
     let mut last_ext_hw_poll = Instant::now();
     let mut stabilized_recorded = false;
     let mut last_stability_check = Instant::now();
+    let mut pending_silent_update_at =
+        if engine.cfg.general.auto_check_updates && engine.safe_mode.is_none() {
+            Some(Instant::now() + Duration::from_secs(45))
+        } else {
+            None
+        };
 
     loop {
         let interval_ms = engine.cfg.general.telemetry_interval_ms.clamp(100, 10_000);
@@ -1057,11 +1151,7 @@ fn run_worker_loop(
         let should_eval_apps = engine.safe_mode.is_none()
             && ((engine.cfg.app_profiles.enabled && !engine.cfg.app_profiles.rules.is_empty())
                 || engine.app_profile_engine.active_rule().is_some());
-        let ext_poll_interval = if visible {
-            Duration::from_millis(2500)
-        } else {
-            Duration::from_secs(5)
-        };
+        let ext_poll_interval = external_hw_poll_interval(visible);
         let ka_secs = engine.cfg.thermal_fan.keep_alive_interval_secs.max(15);
 
         let now = Instant::now();
@@ -1103,6 +1193,9 @@ fn run_worker_loop(
                         return;
                     }
                 }
+                if engine.take_fan_hw_write_happened() {
+                    last_keep_alive = Instant::now();
+                }
                 let (new_sync_rev, new_relaunch) = engine
                     .state
                     .lock()
@@ -1131,6 +1224,18 @@ fn run_worker_loop(
                         "Hardware session stabilized (>=60s); crash-loop guard marked healthy"
                     );
                 }
+            }
+        }
+
+        if pending_silent_update_at.is_some_and(|due| Instant::now() >= due) {
+            pending_silent_update_at = None;
+            if engine.cfg.general.auto_check_updates && engine.safe_mode.is_none() {
+                let _ = engine.handle_command(
+                    WorkerCommand::CheckForUpdates { silent: true },
+                    &self_tx,
+                    &ctx,
+                    &window_visible,
+                );
             }
         }
 
@@ -1163,6 +1268,9 @@ fn run_worker_loop(
             }
             if ran_curve {
                 last_curve_eval = Instant::now();
+            }
+            if engine.take_fan_hw_write_happened() {
+                last_keep_alive = Instant::now();
             }
             let new_auto_rev = engine
                 .state
@@ -1235,11 +1343,7 @@ fn run_worker_loop(
         }
 
         // Periodic external hardware sync (Fn+backlight, display rate, CPU boost, Windows power overlay)
-        let ext_poll_interval = if visible {
-            Duration::from_millis(2500)
-        } else {
-            Duration::from_secs(5)
-        };
+        let ext_poll_interval = external_hw_poll_interval(visible);
         if last_ext_hw_poll.elapsed() >= ext_poll_interval {
             last_ext_hw_poll = Instant::now();
             if engine.poll_external_hw_state_step(true) {
@@ -1478,7 +1582,15 @@ impl WorkerEngine {
             hw_fan_override_active,
             system_suspended: false,
             system_suspended_at: None,
+            fan_hw_write_since_keep_alive: false,
+            last_gui_bat_write_error: None,
         }
+    }
+
+    fn take_fan_hw_write_happened(&mut self) -> bool {
+        let happened = self.fan_hw_write_since_keep_alive;
+        self.fan_hw_write_since_keep_alive = false;
+        happened
     }
 
     fn sync_hw_fan_override(&self, active_mode: FanMode) {
@@ -1490,7 +1602,7 @@ impl WorkerEngine {
 
     fn run_startup_discovery(
         &mut self,
-        self_tx: &Sender<WorkerCommand>,
+        _self_tx: &Sender<WorkerCommand>,
         ctx: &Option<egui::Context>,
         window_visible: &Arc<AtomicBool>,
         started: &Instant,
@@ -1601,10 +1713,60 @@ impl WorkerEngine {
             if let Ok(mut st) = self.state.lock() {
                 st.security = sec.clone();
                 st.conflict_services = conflicts.clone();
-                st.fan_conflict_services = fan_conflicts;
+                st.fan_conflict_services = fan_conflicts.clone();
                 st.hp_charge_service_running = hp_charge_running;
                 st.bump_state_rev();
             }
+            let (copy_status, bat_svc, board_known, pawnio_active) = self
+                .state
+                .lock()
+                .map(|st| {
+                    (
+                        st.installed_copy_status.clone(),
+                        st.battery_service.clone(),
+                        st.board_known,
+                        st.pawnio_cpu_active,
+                    )
+                })
+                .unwrap_or_default();
+            let bat_svc_running = bat_svc.state == omvix_core::BatteryServiceState::Running;
+            let bat_svc_exe_matches = bat_svc.active_binary_path.as_deref().is_some_and(|p| {
+                let norm_active = p.trim().trim_matches('"').to_ascii_lowercase();
+                let norm_inst = bat_svc.installed_exe_path.trim().to_ascii_lowercase();
+                !norm_inst.is_empty() && norm_active.contains(&norm_inst)
+            });
+            tracing::info!(
+                version = env!("CARGO_PKG_VERSION"),
+                pid = std::process::id(),
+                runtime_mode = ?copy_status.runtime_mode,
+                is_admin = sec.is_admin,
+                os_name = %phase2_identity.as_ref().map_or("unknown", |i| i.os_name.as_str()),
+                model = %phase2_identity.as_ref().map_or("unknown", |i| i.model.as_str()),
+                board_id = %self.board_id,
+                bios_version = %phase2_identity.as_ref().map_or("unknown", |i| i.bios_version.as_str()),
+                board_known,
+                bios_writes_allowed = self.bios_writes_allowed,
+                safe_mode = ?self.safe_mode,
+                hiberboot_enabled = ?sec.hiberboot_enabled,
+                battery_service_state = ?bat_svc.state,
+                battery_service_running = bat_svc_running,
+                battery_service_exe_matches = bat_svc_exe_matches,
+                pawnio_active,
+                vbs_status = ?sec.vbs_status,
+                hvci_running = sec.hvci_running,
+                fan_conflicts = ?fan_conflicts,
+                perf_mode = ?self.cfg.thermal_fan.performance_mode,
+                fan_mode = ?self.cfg.thermal_fan.fan_mode,
+                gpu_fan_mode = ?self.cfg.thermal_fan.gpu_fan_mode,
+                guard_enabled = self.cfg.thermal_fan.guard_enabled,
+                battery_enabled = self.cfg.battery.enabled,
+                battery_stop_pct = self.cfg.battery.stop_threshold_pct,
+                battery_start_pct = self.cfg.battery.start_threshold_pct,
+                hold_when_shutdown = self.cfg.battery.hold_when_shutdown,
+                auto_profile_enabled = self.cfg.auto_profile.enabled,
+                overlay_enabled = self.cfg.overlay.enabled,
+                "Startup environment summary"
+            );
             request_repaint_if_visible(ctx, window_visible);
             (sec, conflicts)
         };
@@ -1641,9 +1803,6 @@ impl WorkerEngine {
                 st.bump_state_rev();
             }
             request_repaint_if_visible(ctx, window_visible);
-            if self.cfg.general.auto_check_updates && self.safe_mode.is_none() {
-                let _ = self_tx.send(WorkerCommand::CheckForUpdates { silent: true });
-            }
         }
     }
 
@@ -1654,15 +1813,28 @@ impl WorkerEngine {
         guard_due: bool,
         curve_due: bool,
     ) -> (bool, bool) {
-        let on_battery = self
+        let (on_battery, prev_snap) = self
             .state
             .lock()
             .ok()
-            .and_then(|s| s.telemetry.ac_connected)
-            == Some(false);
+            .map(|s| (s.telemetry.ac_connected == Some(false), s.telemetry.clone()))
+            .unwrap_or_else(|| (false, TelemetrySnapshot::default()));
+        let pre_app_rule = self.app_profile_engine.active_rule();
+        let pre_app_overrides = self.app_profile_engine.manual_overrides();
+        let pre_cpu_mode = effective_fan_mode(&self.cfg, pre_app_rule, pre_app_overrides);
+        let pre_gpu_mode = effective_gpu_fan_mode(&self.cfg, pre_app_rule, pre_app_overrides);
+        let relaxed_ec_poll = should_use_relaxed_ec_poll(
+            visible,
+            self.cfg.overlay.enabled,
+            pre_cpu_mode,
+            pre_gpu_mode,
+            self.thermal_guard.is_active(),
+            &prev_snap,
+        );
         let Ok(snap) = self.backends.telemetry.read_telemetry_with_options(
             visible || self.cfg.overlay.enabled,
             visible || !on_battery,
+            relaxed_ec_poll,
         ) else {
             return (false, false);
         };
@@ -1842,6 +2014,7 @@ impl WorkerEngine {
                         );
                         let res = self.backends.thermal.set_fan_mode(FanMode::Max, None);
                         if res.is_ok() {
+                            self.fan_hw_write_since_keep_alive = true;
                             self.sync_hw_fan_override(FanMode::Max);
                         }
                         if let Err(ref err) = res {
@@ -2334,10 +2507,38 @@ impl WorkerEngine {
                     &self.crash_guard_path,
                     &mut self.hw_applied_recorded,
                 );
-                if let Err(err) = self.backends.battery.set_charge_mode(target) {
-                    tracing::debug!("Auto battery limit skipped: {err}");
-                } else {
+                let ver = omvix_core::apply_charge_mode_verified(
+                    target,
+                    2,
+                    || self.backends.battery.read_firmware_charge_mode(),
+                    |m| self.backends.battery.set_charge_mode(m),
+                    |_| {
+                        #[cfg(all(windows, not(test)))]
+                        {
+                            HpWmiBios::invalidate_thread_cache();
+                            std::thread::sleep(Duration::from_millis(80));
+                        }
+                    },
+                );
+                if ver.write_ok && ver.verified {
+                    if self.last_gui_bat_write_error.take().is_some() {
+                        tracing::info!(
+                            target = ?target,
+                            "GUI battery charge mode write/verification recovered"
+                        );
+                    }
                     self.last_applied_bat_mode = Some(target);
+                } else {
+                    let summary = ver.format_log_summary();
+                    if self.last_gui_bat_write_error.as_deref() != Some(summary.as_str()) {
+                        self.last_gui_bat_write_error = Some(summary.clone());
+                        tracing::warn!(
+                            target = ?target,
+                            detail = %summary,
+                            "GUI battery charge mode write/verification failed"
+                        );
+                    }
+                    self.last_applied_bat_mode = if ver.write_ok { Some(target) } else { None };
                 }
             }
         }
@@ -2384,6 +2585,16 @@ impl WorkerEngine {
             self.sensor_loss_guard.is_active(),
             self.bios_writes_allowed && self.safe_mode.is_none(),
         ) {
+            return false;
+        }
+        let app_rule = self.app_profile_engine.active_rule();
+        let app_overrides = self.app_profile_engine.manual_overrides();
+        let eff_cpu_mode = effective_fan_mode(&self.cfg, app_rule, app_overrides);
+        let eff_gpu_mode = effective_gpu_fan_mode(&self.cfg, app_rule, app_overrides);
+        if eff_cpu_mode == FanMode::Auto
+            && eff_gpu_mode == FanMode::Auto
+            && !self.thermal_guard.is_active()
+        {
             return false;
         }
         record_hw_write_attempt(
@@ -3778,7 +3989,7 @@ impl WorkerEngine {
                     .or_else(|| {
                         self.backends
                             .telemetry
-                            .read_telemetry_with_options(false, false)
+                            .read_telemetry_with_options(false, false, false)
                             .ok()
                             .and_then(|s| s.ac_connected)
                     })
@@ -3857,15 +4068,69 @@ impl WorkerEngine {
                         256 * 1024,
                     ),
                     (
+                        "logs/battery-service.log.old".to_string(),
+                        omvix_windows::battery_service::log_file_path().with_extension("log.old"),
+                        256 * 1024,
+                    ),
+                    (
                         "battery-service.toml".to_string(),
                         omvix_windows::battery_service::config_file_path(),
                         64 * 1024,
                     ),
+                    (
+                        "battery_health_history.json".to_string(),
+                        self.battery_history_path.clone(),
+                        128 * 1024,
+                    ),
                 ];
+                let runtime_summary_json = self.state.lock().ok().map(|st| {
+                    let recent_history: Vec<_> = st
+                        .change_history
+                        .iter()
+                        .take(20)
+                        .map(|e| {
+                            serde_json::json!({
+                                "id": e.id,
+                                "timestamp": e.timestamp,
+                                "domain": e.domain,
+                                "old_summary": e.old_summary,
+                                "new_summary": e.new_summary,
+                            })
+                        })
+                        .collect();
+                    let copy = &st.installed_copy_status;
+                    let summary = serde_json::json!({
+                        "app_version": env!("CARGO_PKG_VERSION"),
+                        "runtime_mode": copy.runtime_mode,
+                        "installed_copy_status": {
+                            "installed_path": copy.installed_path,
+                            "installed_exists": copy.installed_exists,
+                            "running_from_installed": copy.running_from_installed,
+                            "installed_is_outdated": copy.installed_is_outdated,
+                            "task_exists": copy.task_exists,
+                            "current_exe_path": copy.current_exe_path,
+                            "runtime_mode": copy.runtime_mode,
+                        },
+                        "battery_service": st.battery_service,
+                        "hiberboot_enabled": st.security.hiberboot_enabled,
+                        "safe_mode": st.safe_mode,
+                        "thermal_guard_active": st.thermal_guard_active,
+                        "sensor_loss_active": st.sensor_loss_active,
+                        "pawnio_cpu_active": st.pawnio_cpu_active,
+                        "board_id": st.board_id,
+                        "board_known": st.board_known,
+                        "bios_writes_allowed": st.bios_writes_allowed,
+                        "latest_telemetry": st.telemetry,
+                        "recent_change_history": recent_history,
+                    });
+                    serde_json::to_string_pretty(&summary)
+                        .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+                });
                 let mut inputs = SupportBundleInputs {
                     app_version: env!("CARGO_PKG_VERSION").to_string(),
                     config: self.cfg.clone(),
                     diagnostics: None,
+                    runtime_summary_json,
                     log_dir: self.cfg.logging.resolved_dir(),
                     crash_guard_path: Some(self.crash_guard_path.to_path_buf()),
                     extra_text_files,
@@ -3874,35 +4139,37 @@ impl WorkerEngine {
                 let state_clone = Arc::clone(&self.state);
                 let ctx_clone = ctx.clone();
                 let vis_clone = Arc::clone(window_visible);
-                thread::spawn(move || {
-                    let diag = diag_bg.collect_diagnostics().ok();
-                    inputs.diagnostics = diag.clone();
-                    let res = build_support_bundle_zip(&out_path, &inputs);
-                    if let Ok(mut st) = state_clone.lock() {
-                        st.support_bundle_busy = false;
-                        if let Some(report) = diag {
-                            st.diagnostics = Some(report);
-                        }
-                        match res {
-                            Ok(summary) => {
-                                let kb = (summary.total_bytes / 1024).max(1);
-                                st.last_support_bundle_path = Some(summary.output_path.clone());
-                                st.set_toast(
-                                    format!(
-                                        "Support bundle saved ({} files, {kb} KB)",
-                                        summary.file_count
-                                    ),
-                                    false,
-                                );
+                let _ = thread::Builder::new()
+                    .name("support-bundle".to_string())
+                    .spawn(move || {
+                        let diag = diag_bg.collect_diagnostics().ok();
+                        inputs.diagnostics = diag.clone();
+                        let res = build_support_bundle_zip(&out_path, &inputs);
+                        if let Ok(mut st) = state_clone.lock() {
+                            st.support_bundle_busy = false;
+                            if let Some(report) = diag {
+                                st.diagnostics = Some(report);
                             }
-                            Err(err) => {
-                                tracing::warn!("Failed creating support bundle: {err}");
-                                st.set_toast(err.to_string(), true);
+                            match res {
+                                Ok(summary) => {
+                                    let kb = (summary.total_bytes / 1024).max(1);
+                                    st.last_support_bundle_path = Some(summary.output_path.clone());
+                                    st.set_toast(
+                                        format!(
+                                            "Support bundle saved ({} files, {kb} KB)",
+                                            summary.file_count
+                                        ),
+                                        false,
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!("Failed creating support bundle: {err}");
+                                    st.set_toast(err.to_string(), true);
+                                }
                             }
                         }
-                    }
-                    request_repaint_if_visible(&ctx_clone, &vis_clone);
-                });
+                        request_repaint_if_visible(&ctx_clone, &vis_clone);
+                    });
             }
             WorkerCommand::ExportTelemetryCsv(out_path) => {
                 let csv_arc = self
@@ -4040,8 +4307,10 @@ impl WorkerEngine {
                                     }
                                 }
                                 Err(err) => {
-                                    tracing::warn!("Update check failed: {err}");
-                                    if !silent {
+                                    if silent {
+                                        tracing::debug!("Silent startup update check failed: {err}");
+                                    } else {
+                                        tracing::warn!("Update check failed: {err}");
                                         st.update_status = UpdateUiStatus::Error(err.to_string());
                                         st.set_toast(err.to_string(), true);
                                     }
@@ -4456,6 +4725,7 @@ impl WorkerEngine {
                 self.last_written_cpu_pct = cpu_target_pct;
                 self.last_written_gpu_pct = gpu_target_pct;
                 self.last_written_allow_zero_rpm = Some(allow_zero_rpm);
+                self.fan_hw_write_since_keep_alive = true;
             }
         }
         self.sync_hw_fan_override(hw_mode);
@@ -4781,6 +5051,26 @@ impl WorkerEngine {
             return;
         }
         let prev_light = self.last_committed_lighting.clone();
+        let hw_state = self.backends.kbd.get_backlight().ok().flatten();
+        if lighting_hw_matches(
+            &candidate,
+            &prev_light,
+            self.keyboard_dimmed_by_auto_profile,
+            hw_state.as_ref(),
+        ) {
+            tracing::debug!(
+                enabled = candidate.enabled,
+                brightness_pct = candidate.brightness_pct,
+                "Keyboard lighting already matches hardware; skipping 0x20009 write"
+            );
+            self.cfg.lighting = candidate;
+            self.last_committed_lighting = self.cfg.lighting.clone();
+            self.publish_synced_config();
+            if let Ok(mut st) = self.state.lock() {
+                st.set_toast("Keyboard lighting updated", false);
+            }
+            return;
+        }
         record_hw_write_attempt(
             &self.crash_guard,
             &self.crash_guard_path,
@@ -5967,7 +6257,7 @@ fn record_result(state: &Arc<Mutex<SharedState>>, res: Result<()>, ok_msg: Strin
         match res {
             Ok(()) => st.set_toast(ok_msg, false),
             Err(err) => {
-                tracing::warn!("Action failed: {err}");
+                tracing::warn!(action = %ok_msg, "Action failed: {err}");
                 st.set_toast(err.to_string(), true);
             }
         }

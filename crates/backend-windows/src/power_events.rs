@@ -148,95 +148,98 @@ where
     let stop = Arc::new(AtomicBool::new(false));
     let tid_clone = Arc::clone(&thread_id);
     let stop_clone = Arc::clone(&stop);
-    let join = thread::spawn(move || {
-        let tid = unsafe { GetCurrentThreadId() };
-        tid_clone.store(tid, Ordering::Release);
+    let join = thread::Builder::new()
+        .name("power-events".to_string())
+        .spawn(move || {
+            let tid = unsafe { GetCurrentThreadId() };
+            tid_clone.store(tid, Ordering::Release);
 
-        let class_utf16: Vec<u16> = POWER_CLASS_NAME
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let title_utf16: Vec<u16> = "OmvixPowerListener"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+            let class_utf16: Vec<u16> = POWER_CLASS_NAME
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let title_utf16: Vec<u16> = "OmvixPowerListener"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
 
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(power_wnd_proc),
-            hInstance: HINSTANCE::default(),
-            lpszClassName: PCWSTR(class_utf16.as_ptr()),
-            ..Default::default()
-        };
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(power_wnd_proc),
+                hInstance: HINSTANCE::default(),
+                lpszClassName: PCWSTR(class_utf16.as_ptr()),
+                ..Default::default()
+            };
 
-        let atom = unsafe { RegisterClassW(&wc) };
-        if atom == 0 {
-            tracing::debug!("RegisterClassW for OmvixPowerEventWindow returned 0");
-        }
-
-        let hwnd = match unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                PCWSTR(class_utf16.as_ptr()),
-                PCWSTR(title_utf16.as_ptr()),
-                WS_OVERLAPPED,
-                0,
-                0,
-                0,
-                0,
-                HWND::default(),
-                HMENU::default(),
-                HINSTANCE::default(),
-                None,
-            )
-        } {
-            Ok(h) => h,
-            Err(err) => {
-                tracing::warn!("Could not create power event listener window: {err}");
-                let _ = ready_tx.send(());
-                return;
+            let atom = unsafe { RegisterClassW(&wc) };
+            if atom == 0 {
+                tracing::debug!("RegisterClassW for OmvixPowerEventWindow returned 0");
             }
-        };
 
-        let _ = ready_tx.send(());
+            let hwnd = match unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(class_utf16.as_ptr()),
+                    PCWSTR(title_utf16.as_ptr()),
+                    WS_OVERLAPPED,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND::default(),
+                    HMENU::default(),
+                    HINSTANCE::default(),
+                    None,
+                )
+            } {
+                Ok(h) => h,
+                Err(err) => {
+                    tracing::warn!("Could not create power event listener window: {err}");
+                    let _ = ready_tx.send(());
+                    return;
+                }
+            };
 
-        let notify_handle = unsafe {
-            RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE)
-        }
-        .ok();
-        if notify_handle.is_none() {
-            tracing::debug!(
-                "RegisterSuspendResumeNotification failed; relying on WM_POWERBROADCAST"
-            );
-        } else {
-            tracing::info!("Started Windows Sleep / Modern Standby / Shutdown listener");
-        }
+            let _ = ready_tx.send(());
 
-        let mut msg = MSG::default();
-        while !stop_clone.load(Ordering::Acquire)
-            && unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) }.0 > 0
-        {
+            let notify_handle = unsafe {
+                RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE)
+            }
+            .ok();
+            if notify_handle.is_none() {
+                tracing::debug!(
+                    "RegisterSuspendResumeNotification failed; relying on WM_POWERBROADCAST"
+                );
+            } else {
+                tracing::info!("Started Windows Sleep / Modern Standby / Shutdown listener");
+            }
+
+            let mut msg = MSG::default();
+            while !stop_clone.load(Ordering::Acquire)
+                && unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) }.0 > 0
+            {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+
+            if let Some(nh) = notify_handle {
+                unsafe {
+                    let _ = UnregisterSuspendResumeNotification(nh);
+                }
+            }
             unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                let _ = DestroyWindow(hwnd);
+                let _ = UnregisterClassW(PCWSTR(class_utf16.as_ptr()), HINSTANCE::default());
             }
-        }
-
-        if let Some(nh) = notify_handle {
-            unsafe {
-                let _ = UnregisterSuspendResumeNotification(nh);
+            if let Some(lock) = POWER_CALLBACK.get() {
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = None;
+                }
             }
-        }
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-            let _ = UnregisterClassW(PCWSTR(class_utf16.as_ptr()), HINSTANCE::default());
-        }
-        if let Some(lock) = POWER_CALLBACK.get() {
-            if let Ok(mut guard) = lock.lock() {
-                *guard = None;
-            }
-        }
-        tracing::debug!("Stopped Windows power event listener");
-    });
+            tracing::debug!("Stopped Windows power event listener");
+        })
+        .expect("spawn power-events thread");
 
     let _ = ready_rx.recv_timeout(Duration::from_millis(500));
     PowerEventHandle {

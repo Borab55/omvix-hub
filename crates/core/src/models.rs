@@ -643,6 +643,8 @@ pub struct SecurityStatus {
     pub vbs_status: Option<u32>,
     pub hvci_running: bool,
     pub pawn_io_installed: bool,
+    #[serde(default)]
+    pub hiberboot_enabled: Option<bool>,
     pub undervolt_note: String,
 }
 
