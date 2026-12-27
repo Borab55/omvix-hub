@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en.json/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-27
+
 ### Added
 - **Live Logging Controls, Rich Diagnostics & Support Bundle (`omvix-core`, `omvix-windows`, `omvix-hub`, `locales`):**
   - Added `tracing-subscriber`'s `tracing-log` feature and `reload::Layer` with `LogHandle::{set_level, update_limits, clear}` for restart-free log level, rotation limit, and log-clear updates directly from Settings.
