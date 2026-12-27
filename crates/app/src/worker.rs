@@ -447,6 +447,15 @@ impl BackgroundWorker {
     }
 }
 
+impl Drop for BackgroundWorker {
+    fn drop(&mut self) {
+        if let Some(handle) = self.join.take() {
+            let _ = self.tx.send(WorkerCommand::Shutdown);
+            let _ = handle.join();
+        }
+    }
+}
+
 fn push_sample(buf: &mut VecDeque<(f64, f32)>, x: f64, y: f32) {
     if buf.len() >= MAX_HISTORY_SAMPLES {
         buf.pop_front();
@@ -1042,6 +1051,12 @@ fn run_worker_loop(
     let mut last_ext_hw_poll = Instant::now();
     let mut stabilized_recorded = false;
     let mut last_stability_check = Instant::now();
+    let mut pending_silent_update_at =
+        if engine.cfg.general.auto_check_updates && engine.safe_mode.is_none() {
+            Some(Instant::now() + Duration::from_secs(45))
+        } else {
+            None
+        };
 
     loop {
         let interval_ms = engine.cfg.general.telemetry_interval_ms.clamp(100, 10_000);
@@ -1131,6 +1146,18 @@ fn run_worker_loop(
                         "Hardware session stabilized (>=60s); crash-loop guard marked healthy"
                     );
                 }
+            }
+        }
+
+        if pending_silent_update_at.is_some_and(|due| Instant::now() >= due) {
+            pending_silent_update_at = None;
+            if engine.cfg.general.auto_check_updates && engine.safe_mode.is_none() {
+                let _ = engine.handle_command(
+                    WorkerCommand::CheckForUpdates { silent: true },
+                    &self_tx,
+                    &ctx,
+                    &window_visible,
+                );
             }
         }
 
@@ -1490,7 +1517,7 @@ impl WorkerEngine {
 
     fn run_startup_discovery(
         &mut self,
-        self_tx: &Sender<WorkerCommand>,
+        _self_tx: &Sender<WorkerCommand>,
         ctx: &Option<egui::Context>,
         window_visible: &Arc<AtomicBool>,
         started: &Instant,
@@ -1641,9 +1668,6 @@ impl WorkerEngine {
                 st.bump_state_rev();
             }
             request_repaint_if_visible(ctx, window_visible);
-            if self.cfg.general.auto_check_updates && self.safe_mode.is_none() {
-                let _ = self_tx.send(WorkerCommand::CheckForUpdates { silent: true });
-            }
         }
     }
 
@@ -4040,8 +4064,10 @@ impl WorkerEngine {
                                     }
                                 }
                                 Err(err) => {
-                                    tracing::warn!("Update check failed: {err}");
-                                    if !silent {
+                                    if silent {
+                                        tracing::debug!("Silent startup update check failed: {err}");
+                                    } else {
+                                        tracing::warn!("Update check failed: {err}");
                                         st.update_status = UpdateUiStatus::Error(err.to_string());
                                         st.set_toast(err.to_string(), true);
                                     }

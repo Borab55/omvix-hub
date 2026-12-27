@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en.json/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **Clean Exit Teardown & Boot Update Delay (`omvix-hub`, `omvix-windows`):**
+  - Implemented `eframe::App::on_exit` (sharing `teardown_on_exit` with `begin_quit`) and `BackgroundWorker::drop` so Windows Start-Menu Shut Down / Restart exits cleanly stop the worker thread, flush logs, and record `clean_exit_at_unix` in `crash_guard.json`.
+  - Delayed the silent startup GitHub update check by `45s` (logging silent failures at `debug` instead of `warn`) to avoid noisy DNS errors while Wi-Fi reconnects after boot, and added live-verified `8C99` BIOS `F.19` `0x2B` decode assertions (`00 FF 01 00` = `Auto`, `03 FF 01 00` = `Hold`, `04 FF 01 00` = `Inhibit`).
+
 ## [0.9.1] - 2026-12-27
 
 ### Fixed

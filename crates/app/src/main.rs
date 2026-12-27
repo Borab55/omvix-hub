@@ -1891,7 +1891,7 @@ impl OmvixApp {
         self.send_cmd(WorkerCommand::LaunchCustomCommand { command: cmd, args });
     }
 
-    fn begin_quit(&mut self, ctx: &egui::Context) {
+    fn teardown_on_exit(&mut self) {
         if self.quitting {
             return;
         }
@@ -1899,15 +1899,6 @@ impl OmvixApp {
         self.pending_hide_frames = 0;
         self.tray_initialized.store(true, Ordering::Relaxed);
         let _ = self.tray.take();
-        if self.open_drawer.is_some() || win32_is_window(self.drawer_hwnd) {
-            if self.drawer_hwnd != 0 {
-                win32_set_visible(self.drawer_hwnd, false);
-            }
-            ctx.send_viewport_cmd_to(
-                egui::ViewportId::from_hash_of("omvix_drawer_viewport"),
-                egui::ViewportCommand::Close,
-            );
-        }
         self.open_drawer = None;
         self.reset_drawer_handles();
         self.force_quit.store(true, Ordering::SeqCst);
@@ -1932,6 +1923,22 @@ impl OmvixApp {
         if let Some(h) = &self.log_handle {
             h.flush();
         }
+    }
+
+    fn begin_quit(&mut self, ctx: &egui::Context) {
+        if self.quitting {
+            return;
+        }
+        if self.open_drawer.is_some() || win32_is_window(self.drawer_hwnd) {
+            if self.drawer_hwnd != 0 {
+                win32_set_visible(self.drawer_hwnd, false);
+            }
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::from_hash_of("omvix_drawer_viewport"),
+                egui::ViewportCommand::Close,
+            );
+        }
+        self.teardown_on_exit();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -3145,6 +3152,12 @@ impl eframe::App for OmvixApp {
             .is_some_and(|t| t.elapsed() >= Duration::from_millis(400))
         {
             self.save_config();
+        }
+    }
+
+    fn on_exit(&mut self) {
+        if !self.quitting {
+            self.teardown_on_exit();
         }
     }
 }
