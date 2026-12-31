@@ -5,19 +5,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en.json/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-31
+
 ### Added
 - **3-Layer Multi-Laptop Compatibility & `8A3E` (`HP Victus 15-fb0xxx`) Support (`omvix-core`, `omvix-windows`, `omvix-hub`, `docs`):**
   - Added `BoardVerificationTier`, `ThermalProfilePayloadFormat`, `BoardQuirks`, `HardwareCapabilities`, `AcpiThermalZoneEntry`, and `CpuTempSource` models; registered verified `8A3E` (`Victus`, 2-byte `0x1A`, white-only stub keyboard quirk, no `0x23`) and `8A3D` plus upstream Linux `hp-wmi.c` `Victus`/`VictusS`/`OmenV1`/`OmenV0` board registries (`lookup_board`).
   - Added pure decoders for `SystemDesignData (0x28)` thermal policy version, `FanTypeGet (0x2C)` nibbles, read-only `ThermalProfileGet_0B (0x0B)` probe, and `build_capabilities_from_probes`.
   - Added driverless `MSAcpi_ThermalZoneTemperature` CPU temperature fallback when PawnIO is inactive, plus AMD Ryzen (Family 17h–1Ah) `AMDFamily17.bin` (`ioctl_read_smn(0x00059800)` `Tctl`) support with pinned SHA-256 verification and `CPUID(0)` vendor detection.
   - Expanded `diagnostics.json` (`cpu_manufacturer`, `cpu_caption`, `cpu_cores`, `capabilities`, `acpi_thermal_zones`, `resolved_thermal_scheme`) and `runtime_summary.json` (`cpu_temp_source`, `emi_channels`, `wgpu_adapter_summary`, `detected_keyboard_type`, `detected_gpu_mode`, `display_mode`, `cpu_boost`, `active_win_power_mode`, `battery_status`, `capabilities`).
-  - Added living hardware compatibility matrix [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) and ignored `support-bundles/*` (except `README.md`) in `.gitignore`.
+  - Added living hardware compatibility matrix [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md), surfaced the compatibility summary table directly in `README.md`, polished `README.md` for end users, and ignored `support-bundles/*` (except `README.md`) in `.gitignore`.
 
 ### Fixed
 - **Classic Victus `0x1A` Compatibility, `Max` Fan Lock & `SensorLossGuard` Spam (`omvix-core`, `omvix-windows`, `omvix-hub`):**
   - Fixed `ThermalProfileScheme::Victus` `Quiet` byte to `0x03` (upstream `hp-wmi.c`), implemented schema-aware `0x1A` payload fallback (2-byte `[0xFF, mode]` first on `Victus`/`OmenV0`; 4-byte `[0xFF, mode, by_bios, 0x00]` preserved first on `VictusS`/`OmenV1`), and ensured `FanMode::Auto` succeeds after clearing `0x27 [0]` even if `0x1A` fails so laptops never stay locked in `Max` Fan.
   - Suppressed `SensorLossGuard` BIOS writes and warning toasts when effective CPU & GPU fan modes are already `Auto` with Thermal Guard inactive.
   - Mapped keyboard type byte `0x06` (`06 32` on `8A3E`) to `WhiteBacklight`, enriched `HpWmiBios::execute` error messages with `cmd`/`type`/`in_len`/`method`, and reduced AMD multi-interface EMI initialization logs to a single `INFO` line for the selected package interface.
+  - Made `has_intel_msr_module` CPU-vendor-aware (checking `AMDFamily17.bin` on AMD), verified `AMDFamily17.bin` presence after AMD PawnIO module installation, and skipped AMD SMN reads cleanly if `Global\Access_PCI` mutex acquisition times out (`200ms`).
 
 ## [0.9.2] - 2026-12-27
 
