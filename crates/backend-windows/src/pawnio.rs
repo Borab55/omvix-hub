@@ -181,10 +181,13 @@ pub fn is_pawnio_driver_installed() -> bool {
     pf_pawnio.join("PawnIOUtil.exe").exists()
 }
 
-/// Returns true when a verified `IntelMSR.bin` or `AMDFamily17.bin` PawnIO module is present.
+/// Returns true when the verified CPU-vendor-matched PawnIO module (`IntelMSR.bin` for Intel,
+/// `AMDFamily17.bin` for AMD) is present.
 pub fn has_intel_msr_module() -> bool {
-    find_named_module("IntelMSR.bin", INTEL_MSR_BIN_SHA256).is_some()
-        || find_named_module("AMDFamily17.bin", AMD_FAMILY17_BIN_SHA256).is_some()
+    match detect_cpu_vendor() {
+        CpuVendor::Amd => find_named_module("AMDFamily17.bin", AMD_FAMILY17_BIN_SHA256).is_some(),
+        _ => find_named_module("IntelMSR.bin", INTEL_MSR_BIN_SHA256).is_some(),
+    }
 }
 
 /// Downloads and verifies pinned PawnIO (`2.2.0`) + `PawnIO.Modules` (`0.2.12`) with SHA-256 and
@@ -342,6 +345,10 @@ try {
                 "Post-install AMDFamily17.bin SHA-256 verification failed: {amd_digest}"
             )));
         }
+    } else if detect_cpu_vendor() == CpuVendor::Amd {
+        return Err(OmvixError::DriverRequired(
+            "AMDFamily17.bin missing after PawnIO.Modules extraction on AMD CPU".to_string(),
+        ));
     }
 
     let needs_reboot = stdout.contains("REBOOT=True");
@@ -350,12 +357,12 @@ try {
         setup_ver = PAWNIO_SETUP_VERSION,
         modules_ver = PAWNIO_MODULES_VERSION,
         needs_reboot,
-        "Pinned PawnIO + IntelMSR.bin verified & installed"
+        "Pinned PawnIO & CPU sensor modules verified & installed"
     );
     if needs_reboot {
         Ok("PawnIO installed (reboot recommended if sensor stays inactive)".to_string())
     } else {
-        Ok("PawnIO & IntelMSR.bin verified and ready".to_string())
+        Ok("PawnIO & CPU sensor modules verified and ready".to_string())
     }
 }
 
@@ -416,7 +423,7 @@ fn read_verified_module_with_sha(path: &Path, expected_sha256: &str) -> Option<V
     } else {
         tracing::warn!(
             path = %path.display(),
-            "Rejected IntelMSR.bin module failing pinned SHA-256 verification"
+            "Rejected PawnIO module failing pinned SHA-256 verification"
         );
         None
     }
@@ -676,22 +683,24 @@ impl PawnIoCpuTempReader {
         }
 
         let mtx_name = HSTRING::from(r"Global\Access_PCI");
-        let _guard = unsafe { CreateMutexW(None, false, PCWSTR(mtx_name.as_ptr())) }
-            .ok()
-            .and_then(|h| {
-                if h.is_invalid() {
-                    return None;
-                }
-                let rc = unsafe { WaitForSingleObject(h, 50) };
+        let _guard = match unsafe { CreateMutexW(None, false, PCWSTR(mtx_name.as_ptr())) } {
+            Ok(h) if !h.is_invalid() => {
+                let rc = unsafe { WaitForSingleObject(h, 200) };
                 if rc == WAIT_OBJECT_0 || rc == WAIT_ABANDONED {
                     Some(MutexGuard(Some(h)))
                 } else {
+                    tracing::debug!(
+                        wait_rc = rc.0,
+                        "Timed out acquiring Global\\Access_PCI mutex; skipping AMD SMN read"
+                    );
                     unsafe {
                         let _ = CloseHandle(h);
                     }
-                    None
+                    return None;
                 }
-            });
+            }
+            _ => None,
+        };
         self.exec_u64_fn(b"ioctl_read_smn", u64::from(offset))
             .map(|v| v as u32)
     }

@@ -18,9 +18,9 @@ Bu belge, **Omvix Hub**'ın gerçek kullanıcı destek paketleri (`support-bundl
 | **`8A3E`** | HP Victus 15-fb0xxx | AMD Ryzen 5 5600H / GTX 1650 | `F.22` | `Victus` (`0x03/0x00/0x01`) | 2 bayt (`[FF, mode]`) | ✅ 2 fan (`58/55`, `0x2C=21`) | 🧪 `Max` ✅, `Auto` (`0x1A` 2-bayt + `0x27=0` güvenli dönüş) testi bekleniyor | 🧪 ACPI Thermal Zone + PawnIO `AMDFamily17.bin` (`0x59800`) testi bekleniyor | ❌ (`0x23` → `0°C`) | ❌ (`rc=3`) | ✅ `WhiteBacklight` (`06 32`, RGB stub notu) | 🧪 `02 FF 01 00` gözlendi (Adaptive Battery Optimizer / yazım testi bekleniyor) | `2026-12-29` (`v0.9.2`) |
 
 ### `8A3E` (`HP Victus 15-fb0xxx`, `v0.9.2` Paket Bulguları)
-- `v0.9.2` paketinde 4 baytlık `0x1A [0xFF, mode, 0x01, 0x00]` çağrısı `WDM specific return code: 31 (0x80041001)` döndürdü ve `FanMode::Auto` geçişi `Max` fanda kilitli kaldı. Yeni sürümde `Victus` için **2 bayt `0x1A`**, **`Quiet=0x03`** ve `0x27 [0]` sonrası `0x1A` hata verse bile `Auto` geçişini kilitlemeyen koruma eklendi.
+- `v0.9.2` paketinde 4 baytlık `0x1A [0xFF, mode, 0x01, 0x00]` çağrısı `WDM specific return code: 31 (0x80041001)` döndürdü ve `FanMode::Auto` geçişi `Max` fanda kilitli kaldı. `v0.9.3` ile `Victus` için **2 bayt `0x1A`**, **`Quiet=0x03`** ve `0x27 [0]` sonrası `0x1A` hata verse bile `Auto` geçişini kilitlemeyen koruma eklendi.
 - `0x20009 / 0x01` yanıtı `06 32` döndürse de `Victus 15-fb0xxx` fiziksel olarak **tek renk beyaz aydınlatmalıdır** (`keyboard_white_only_stub = true`).
-- `v0.9.2`'de `cpu_temp_c = null` ve `0x23 = 0°C` olduğundan GTX 1650 uyuduğunda `SensorLossGuard` yanlış tetikleniyordu. Yeni sürümde: (1) `Auto` modunda gereksiz `SensorLossGuard` bastırıldı, (2) sürücüsüz `MSAcpi_ThermalZoneTemperature` fallback eklendi, (3) AMD Ryzen için pinlenmiş SHA-256 ile `AMDFamily17.bin` (`ioctl_read_smn(0x00059800)`) desteği eklendi.
+- `v0.9.2`'de `cpu_temp_c = null` ve `0x23 = 0°C` olduğundan GTX 1650 uyuduğunda `SensorLossGuard` yanlış tetikleniyordu. `v0.9.3` ile: (1) `Auto` modunda gereksiz `SensorLossGuard` bastırıldı, (2) sürücüsüz `MSAcpi_ThermalZoneTemperature` fallback eklendi, (3) AMD Ryzen için pinlenmiş SHA-256 ile `AMDFamily17.bin` (`ioctl_read_smn(0x00059800)`) desteği eklendi.
 
 ---
 
@@ -43,7 +43,16 @@ Aşağıdaki kartlar [`crates/core/src/boards.rs`](../crates/core/src/boards.rs)
 
 ---
 
-## 3. Yeni Destek Paketi Sonrası Güncelleme Protokolü
+## 3. Kendi Laptopunuzu Nasıl Ekletebilirsiniz?
+
+HP Victus veya OMEN dizüstü bilgisayarınızı bu tabloda doğrulamak veya desteklenmeyen bir özelliği bildirmek için:
+1. **Omvix Hub** içinde **Ekstra -> Tanılama & Geçmiş -> Destek Paketi (.zip)** butonuna tıklayın.
+2. Oluşan `.zip` dosyasını [GitHub Issues](https://github.com/Borab55/omvix-hub/issues) üzerinde yeni bir kayıt açarak ekleyin ve çalışan/çalışmayan özellikleri kısaca yazın (ör. Auto/Max fan, CPU sıcaklığı, klavye ışığı, batarya limiti).
+3. **Gizlilik Notu:** Destek paketi oluşturulurken Windows kullanıcı adınız, bilgisayar adınız ve kullanıcı klasör yollarınız otomatik olarak gizlenir (maskelenir).
+
+---
+
+## 4. Yeni Destek Paketi Sonrası Güncelleme Protokolü
 
 Her yeni `support-bundles/<YYYY-MM-DD>_<board-id>_<etiket>/` paketi incelendiğinde:
 1. `diagnostics.json` (`identity`, `capabilities`, `probes`, `acpi_thermal_zones`) ve `runtime_summary.json` (`resolved_thermal_scheme`, `cpu_temp_source`, `emi_channels`, `battery_status`, `detected_keyboard_type`) alanlarını kontrol et.
