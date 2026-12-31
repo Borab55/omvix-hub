@@ -1089,7 +1089,7 @@ fn main() {
         "Omvix Hub",
         options,
         Box::new(move |cc| {
-            if let Some(rs) = &cc.wgpu_render_state {
+            let wgpu_adapter_summary = cc.wgpu_render_state.as_ref().map(|rs| {
                 let info = rs.adapter.get_info();
                 tracing::info!(
                     adapter = %info.name,
@@ -1097,7 +1097,8 @@ fn main() {
                     device_type = ?info.device_type,
                     "Initialized wgpu graphics adapter"
                 );
-            }
+                format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type)
+            });
 
             #[cfg(windows)]
             if let Ok(wh) = cc.window_handle() {
@@ -1113,7 +1114,7 @@ fn main() {
                 &cfg.general.custom_theme,
                 cfg.general.font_scale_pct,
             );
-            Ok(Box::new(OmvixApp::new(
+            let app = OmvixApp::new(
                 cc.egui_ctx.clone(),
                 cfg,
                 cfg_path,
@@ -1128,7 +1129,13 @@ fn main() {
                 hw_fan_override_active,
                 #[cfg(windows)]
                 single_instance,
-            )))
+            );
+            if let Some(summary) = wgpu_adapter_summary {
+                if let Ok(mut st) = app.state.lock() {
+                    st.wgpu_adapter_summary = Some(summary);
+                }
+            }
+            Ok(Box::new(app))
         }),
     ) {
         tracing::error!("eframe exited with error: {err}");

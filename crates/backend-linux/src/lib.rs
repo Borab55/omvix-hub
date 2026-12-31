@@ -92,12 +92,20 @@ impl DiagnosticsBackend for LinuxDiagnosticsBackend {
             manufacturer: Self::read_dmi("sys_vendor"),
             model: Self::read_dmi("product_name"),
             system_family: Self::read_dmi("product_family"),
-            board_id,
+            board_id: board_id.clone(),
             bios_version: Self::read_dmi("bios_version"),
             cpu_name: String::new(),
+            cpu_manufacturer: String::new(),
+            cpu_caption: String::new(),
+            cpu_cores: None,
             gpu_names: Vec::new(),
             os_name: std::env::consts::OS.to_string(),
         };
+        let resolved_thermal_scheme = omvix_core::thermal::resolve_scheme_from_identity(
+            &board_id,
+            &identity.model,
+            &identity.system_family,
+        );
 
         let hp_wmi_loaded = Path::new("/sys/devices/platform/hp-wmi").exists();
         let acpi_call_present = Path::new("/proc/acpi/call").exists();
@@ -123,6 +131,9 @@ impl DiagnosticsBackend for LinuxDiagnosticsBackend {
             wmi_error: None,
             conflict_services: Vec::new(),
             probes: Vec::new(),
+            capabilities: None,
+            acpi_thermal_zones: Vec::new(),
+            resolved_thermal_scheme,
         })
     }
 }

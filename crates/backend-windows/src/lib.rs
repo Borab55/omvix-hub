@@ -108,6 +108,14 @@ impl DiagnosticsBackend for WindowsDiagnosticsBackend {
                     (hpqbintm_class_exists, Some(err.to_string()), Vec::new())
                 }
             };
+            let capabilities = Some(wmi_bios::build_capabilities_from_probes(&probes));
+            let acpi_thermal_zones = system_info::query_acpi_thermal_zones();
+            let resolved_thermal_scheme = omvix_core::thermal::resolve_scheme_with_capabilities(
+                &identity.board_id,
+                &identity.model,
+                &identity.system_family,
+                capabilities.as_ref().and_then(|c| c.thermal_policy_version),
+            );
 
             Ok(DiagnosticReport {
                 generated_at: Utc::now(),
@@ -120,6 +128,9 @@ impl DiagnosticsBackend for WindowsDiagnosticsBackend {
                 wmi_error,
                 conflict_services,
                 probes,
+                capabilities,
+                acpi_thermal_zones,
+                resolved_thermal_scheme,
             })
         }
     }

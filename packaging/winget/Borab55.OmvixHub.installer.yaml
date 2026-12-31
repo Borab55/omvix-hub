@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: Borab55.OmvixHub
-PackageVersion: 0.9.2
+PackageVersion: 0.9.3
 Platform:
   - Windows.Desktop
 MinimumOSVersion: 10.0.17763.0
@@ -15,7 +15,7 @@ InstallerSwitches:
   Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-
   SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART /SP-
 UpgradeBehavior: install
-ReleaseDate: 2026-12-27
+ReleaseDate: 2026-12-31
 AppsAndFeaturesEntries:
   - DisplayName: Omvix Hub
     Publisher: Borab55
@@ -23,7 +23,7 @@ AppsAndFeaturesEntries:
     InstallerType: inno
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/Borab55/omvix-hub/releases/download/v0.9.2/OmvixHub-v0.9.2-Setup.exe
+    InstallerUrl: https://github.com/Borab55/omvix-hub/releases/download/v0.9.3/OmvixHub-v0.9.3-Setup.exe
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
 ManifestType: installer
 ManifestVersion: 1.6.0

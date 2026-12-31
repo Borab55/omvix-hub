@@ -10,6 +10,12 @@ pub struct SystemIdentity {
     pub board_id: String,
     pub bios_version: String,
     pub cpu_name: String,
+    #[serde(default)]
+    pub cpu_manufacturer: String,
+    #[serde(default)]
+    pub cpu_caption: String,
+    #[serde(default)]
+    pub cpu_cores: Option<u32>,
     pub gpu_names: Vec<String>,
     pub os_name: String,
 }
@@ -24,6 +30,60 @@ pub enum ThermalProfileScheme {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BoardVerificationTier {
+    Verified,
+    Community,
+    UpstreamHpWmi,
+    #[default]
+    AutoDetected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThermalProfilePayloadFormat {
+    #[default]
+    Auto,
+    TwoByte,
+    FourByteWithByBios,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BoardQuirks {
+    pub thermal_0x1a_payload: ThermalProfilePayloadFormat,
+    pub has_chassis_sensor_0x23: Option<bool>,
+    pub keyboard_white_only_stub: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HardwareCapabilities {
+    pub thermal_policy_version: Option<u8>,
+    pub system_design_byte0: Option<u8>,
+    pub fan_types: Vec<String>,
+    pub fan_count: Option<usize>,
+    pub fan_max_levels: Vec<u8>,
+    pub mux_supported: Option<bool>,
+    pub chassis_sensor_0x23_valid: Option<bool>,
+    pub battery_0x2b_supported: Option<bool>,
+    pub keyboard_type_raw: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcpiThermalZoneEntry {
+    pub instance_name: String,
+    pub temp_c: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CpuTempSource {
+    PawnIoIntel,
+    PawnIoAmd,
+    AcpiThermalZone,
+    #[default]
+    None,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoardProfile {
     pub board_id: Cow<'static, str>,
@@ -33,6 +93,10 @@ pub struct BoardProfile {
     pub expected_keyboard: KeyboardType,
     pub expected_charge_limit: bool,
     pub notes: Cow<'static, str>,
+    #[serde(default)]
+    pub verification_tier: BoardVerificationTier,
+    #[serde(default)]
+    pub quirks: BoardQuirks,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -718,6 +782,12 @@ pub struct DiagnosticReport {
     pub wmi_error: Option<String>,
     pub conflict_services: Vec<ConflictServiceInfo>,
     pub probes: Vec<WmiProbeEntry>,
+    #[serde(default)]
+    pub capabilities: Option<HardwareCapabilities>,
+    #[serde(default)]
+    pub acpi_thermal_zones: Vec<AcpiThermalZoneEntry>,
+    #[serde(default)]
+    pub resolved_thermal_scheme: ThermalProfileScheme,
 }
 
 /// Runtime location/deployment classification of the active Omvix Hub binary.

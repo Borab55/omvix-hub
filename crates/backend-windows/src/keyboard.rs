@@ -23,6 +23,23 @@ impl WindowsKeyboardBackend {
         )
     }
 
+    /// Decodes the raw keyboard type byte from HP WMI `0x20009 / 0x01`.
+    /// Note: byte `0x06` (`06 32` on Victus 15-fb0xxx / `8A3E`) maps to `WhiteBacklight`
+    /// because firmware exposes a stub RGB ColorTable without physical RGB LEDs.
+    pub(crate) fn decode_keyboard_type_byte(raw: u8) -> Option<KeyboardType> {
+        match raw {
+            0 | 6 => Some(KeyboardType::WhiteBacklight),
+            1 => Some(KeyboardType::FourZoneRgb),
+            // Observed on Victus 16-r1 (8C99 BIOS F.19): 0x07 0x42 = SingleZoneRgb
+            2 | 7 => Some(KeyboardType::SingleZoneRgb),
+            3 => Some(KeyboardType::PerKeyRgb),
+            other => {
+                tracing::debug!(raw_type = other, "Unmapped WMI keyboard type byte");
+                None
+            }
+        }
+    }
+
     /// Decodes the raw power-state payload returned by HP WMI `0x20009 / 0x04`.
     ///
     /// Returns `None` for any unrecognized byte instead of guessing unverified BIOS encodings.
@@ -58,20 +75,18 @@ impl WindowsKeyboardBackend {
 
 impl KeyboardBackend for WindowsKeyboardBackend {
     fn detect_keyboard_type(&self) -> Result<KeyboardType> {
+        if let Ok(id) = collect_system_identity() {
+            if let Some(board) = lookup_board(&id.board_id) {
+                if board.quirks.keyboard_white_only_stub {
+                    return Ok(KeyboardType::WhiteBacklight);
+                }
+            }
+        }
+
         let wmi_type = HpWmiBios::with_cached(|bios| {
             let resp = bios.execute(0x20009, 0x01, &[0u8; 4], OutputSize::Size4)?;
             if resp.return_code == 0 && !resp.data.is_empty() {
-                Ok(match resp.data[0] {
-                    0 => Some(KeyboardType::WhiteBacklight),
-                    1 => Some(KeyboardType::FourZoneRgb),
-                    // Observed on Victus 16-r1 (8C99 BIOS F.19): 0x07 0x42 = SingleZoneRgb
-                    2 | 7 => Some(KeyboardType::SingleZoneRgb),
-                    3 => Some(KeyboardType::PerKeyRgb),
-                    other => {
-                        tracing::debug!(raw_type = other, "Unmapped WMI keyboard type byte");
-                        None
-                    }
-                })
+                Ok(Self::decode_keyboard_type_byte(resp.data[0]))
             } else {
                 Ok(None)
             }
@@ -244,5 +259,33 @@ mod tests {
             }
         );
         assert!(WindowsKeyboardBackend::parse_color_table_zones(&table[..36]).is_empty());
+    }
+
+    #[test]
+    fn decodes_keyboard_type_byte_including_8a3e_white_backlight() {
+        assert_eq!(
+            WindowsKeyboardBackend::decode_keyboard_type_byte(0x00),
+            Some(KeyboardType::WhiteBacklight)
+        );
+        assert_eq!(
+            WindowsKeyboardBackend::decode_keyboard_type_byte(0x06),
+            Some(KeyboardType::WhiteBacklight)
+        );
+        assert_eq!(
+            WindowsKeyboardBackend::decode_keyboard_type_byte(0x01),
+            Some(KeyboardType::FourZoneRgb)
+        );
+        assert_eq!(
+            WindowsKeyboardBackend::decode_keyboard_type_byte(0x07),
+            Some(KeyboardType::SingleZoneRgb)
+        );
+        assert_eq!(
+            WindowsKeyboardBackend::decode_keyboard_type_byte(0x03),
+            Some(KeyboardType::PerKeyRgb)
+        );
+        assert_eq!(
+            WindowsKeyboardBackend::decode_keyboard_type_byte(0xEE),
+            None
+        );
     }
 }

@@ -57,6 +57,9 @@ impl Default for MockHardwareState {
                     board_id: "8C99".to_string(),
                     bios_version: "F.20".to_string(),
                     cpu_name: "Intel Core i7-14700HX".to_string(),
+                    cpu_manufacturer: "GenuineIntel".to_string(),
+                    cpu_caption: "Intel64 Family 6".to_string(),
+                    cpu_cores: Some(20),
                     gpu_names: vec!["NVIDIA RTX 4060".to_string()],
                     os_name: "Windows 11".to_string(),
                 },
@@ -74,6 +77,9 @@ impl Default for MockHardwareState {
                 wmi_error: None,
                 conflict_services: Vec::new(),
                 probes: Vec::new(),
+                capabilities: None,
+                acpi_thermal_zones: Vec::new(),
+                resolved_thermal_scheme: omvix_core::ThermalProfileScheme::VictusS,
             },
             telemetry_snap: TelemetrySnapshot {
                 cpu_temp_c: Some(52.0),
@@ -2612,4 +2618,35 @@ fn integration_gui_battery_poll_uses_verified_write_and_tracks_failure_recovery(
         rig.inner.lock().unwrap().battery_status.current_mode,
         BatteryChargeMode::Inhibit
     );
+}
+
+#[test]
+fn integration_sensor_loss_does_not_spam_or_write_bios_when_already_in_auto_mode() {
+    let dir = TempDirGuard::create("sensor_loss_auto_noop");
+    let mut cfg = AppConfig::default();
+    cfg.thermal_fan.fan_mode = FanMode::Auto;
+    cfg.thermal_fan.gpu_fan_mode = FanMode::Auto;
+
+    let mut mock = MockHardwareState::default();
+    mock.telemetry_snap.cpu_temp_c = None;
+    mock.telemetry_snap.gpu_temp_c = None;
+    mock.telemetry_snap.chassis_temp_c = None;
+    let rig = MockRig::new(mock);
+    let (mut engine, state) = make_test_engine(&rig, cfg, "8A3E", true, None, dir.path());
+
+    // Already in Auto mode: missing sensors must NOT spam warnings or write BIOS 0x1A/0x27.
+    for t in [0.0, 2.0, 6.0, 10.0] {
+        engine.poll_telemetry_step(t, true, false, false);
+    }
+    assert!(!state.lock().unwrap().sensor_loss_active);
+    assert!(rig.inner.lock().unwrap().dual_fan_writes.is_empty());
+    assert!(rig.inner.lock().unwrap().toasts.is_empty());
+
+    // Switching to CustomCurve engages SensorLossGuard after 6s timeout as before.
+    engine.cfg.thermal_fan.fan_mode = FanMode::CustomCurve;
+    engine.cfg.thermal_fan.gpu_fan_mode = FanMode::CustomCurve;
+    engine.poll_telemetry_step(12.0, true, false, false);
+    engine.poll_telemetry_step(19.0, true, false, false);
+    assert!(state.lock().unwrap().sensor_loss_active);
+    assert_eq!(rig.inner.lock().unwrap().fan_mode, FanMode::Auto);
 }

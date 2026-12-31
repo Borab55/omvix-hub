@@ -42,6 +42,10 @@ pub const GUARD_RETRY_INTERVAL_SECS: f64 = 2.0;
 pub const GUARD_RPM_VERIFY_DELAY_SECS: f64 = 4.0;
 
 /// Maps an abstract `PerformanceMode` and board `ThermalProfileScheme` to the HP BIOS WMI byte.
+/// Aligned with upstream Linux `hp-wmi.c`:
+/// - `VictusS` / `OmenV1`: `Quiet=0x50`, `Balanced=0x30`, `Performance=0x31`
+/// - `Victus`: `Balanced=0x00`, `Performance=0x01`, `Quiet=0x03`
+/// - `OmenV0` / `Unknown`: `Balanced=0x00`, `Performance=0x01`, `Quiet=0x02`
 pub fn thermal_profile_byte(scheme: ThermalProfileScheme, mode: PerformanceMode) -> u8 {
     match scheme {
         ThermalProfileScheme::VictusS | ThermalProfileScheme::OmenV1 => match mode {
@@ -49,9 +53,12 @@ pub fn thermal_profile_byte(scheme: ThermalProfileScheme, mode: PerformanceMode)
             PerformanceMode::Balanced => 0x30,
             PerformanceMode::Performance => 0x31,
         },
-        ThermalProfileScheme::Victus
-        | ThermalProfileScheme::OmenV0
-        | ThermalProfileScheme::Unknown => match mode {
+        ThermalProfileScheme::Victus => match mode {
+            PerformanceMode::Balanced => 0x00,
+            PerformanceMode::Performance => 0x01,
+            PerformanceMode::Quiet => 0x03,
+        },
+        ThermalProfileScheme::OmenV0 | ThermalProfileScheme::Unknown => match mode {
             PerformanceMode::Balanced => 0x00,
             PerformanceMode::Performance => 0x01,
             PerformanceMode::Quiet => 0x02,
@@ -963,10 +970,37 @@ pub fn resolve_scheme_from_identity(
     model: &str,
     family: &str,
 ) -> ThermalProfileScheme {
+    resolve_scheme_with_capabilities(board_id, model, family, None)
+}
+
+/// Resolves the `ThermalProfileScheme` using the board DB first, then runtime `0x28`
+/// `ThermalPolicyVersion` capability when the board ID is unknown.
+pub fn resolve_scheme_with_capabilities(
+    board_id: &str,
+    model: &str,
+    family: &str,
+    thermal_policy_version: Option<u8>,
+) -> ThermalProfileScheme {
     if let Some(board) = lookup_board(board_id) {
         return board.thermal_scheme;
     }
     let combined = format!("{model} {family}").to_ascii_lowercase();
+    if let Some(ver) = thermal_policy_version {
+        if combined.contains("victus") {
+            return if ver >= 1 {
+                ThermalProfileScheme::VictusS
+            } else {
+                ThermalProfileScheme::Victus
+            };
+        }
+        if combined.contains("omen") {
+            return if ver >= 1 {
+                ThermalProfileScheme::OmenV1
+            } else {
+                ThermalProfileScheme::OmenV0
+            };
+        }
+    }
     if combined.contains("victus") {
         if combined.contains("16-r") || combined.contains("16-s") {
             ThermalProfileScheme::VictusS
@@ -1011,8 +1045,32 @@ mod tests {
             0x01
         );
         assert_eq!(
+            thermal_profile_byte(ThermalProfileScheme::Victus, PerformanceMode::Quiet),
+            0x03
+        );
+        assert_eq!(
             thermal_profile_byte(ThermalProfileScheme::OmenV0, PerformanceMode::Quiet),
             0x02
+        );
+    }
+
+    #[test]
+    fn resolve_scheme_uses_capabilities_when_board_unknown() {
+        assert_eq!(
+            resolve_scheme_with_capabilities("ZZZZ", "Victus 15", "HP VICTUS", Some(0)),
+            ThermalProfileScheme::Victus
+        );
+        assert_eq!(
+            resolve_scheme_with_capabilities("ZZZZ", "Victus 16", "HP VICTUS", Some(1)),
+            ThermalProfileScheme::VictusS
+        );
+        assert_eq!(
+            resolve_scheme_with_capabilities("ZZZZ", "OMEN 16", "HP OMEN", Some(0)),
+            ThermalProfileScheme::OmenV0
+        );
+        assert_eq!(
+            resolve_scheme_with_capabilities("ZZZZ", "OMEN 16", "HP OMEN", Some(1)),
+            ThermalProfileScheme::OmenV1
         );
     }
 

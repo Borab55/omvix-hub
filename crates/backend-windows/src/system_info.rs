@@ -1,5 +1,7 @@
 use crate::wmi_com::{get_string, get_u32, get_u32_array, WmiConnection};
-use omvix_core::{ConflictServiceInfo, Result, SecurityStatus, SystemIdentity};
+use omvix_core::{
+    AcpiThermalZoneEntry, ConflictServiceInfo, Result, SecurityStatus, SystemIdentity,
+};
 use std::sync::OnceLock;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
@@ -74,12 +76,24 @@ pub fn collect_system_identity() -> Result<SystemIdentity> {
         .and_then(|o| get_string(&o, "SMBIOSBIOSVersion"))
         .unwrap_or_default();
 
-    let cpu_name = cim
-        .query("SELECT Name FROM Win32_Processor")?
+    let (cpu_name, cpu_manufacturer, cpu_caption, cpu_cores) = cim
+        .query("SELECT Name, Manufacturer, Caption, NumberOfCores FROM Win32_Processor")?
         .into_iter()
         .next()
-        .and_then(|o| get_string(&o, "Name"))
-        .map(|s| s.trim().to_string())
+        .map(|o| {
+            (
+                get_string(&o, "Name")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default(),
+                get_string(&o, "Manufacturer")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default(),
+                get_string(&o, "Caption")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default(),
+                get_u32(&o, "NumberOfCores"),
+            )
+        })
         .unwrap_or_default();
 
     let gpu_names = cim
@@ -112,6 +126,9 @@ pub fn collect_system_identity() -> Result<SystemIdentity> {
         board_id,
         bios_version,
         cpu_name,
+        cpu_manufacturer,
+        cpu_caption,
+        cpu_cores,
         gpu_names,
         os_name,
     };
@@ -234,6 +251,35 @@ impl Drop for ScHandleGuard {
     }
 }
 
+/// Converts ACPI `MSAcpi_ThermalZoneTemperature` deci-Kelvin values to °C within `15..=115°C`.
+pub fn decikelvin_to_celsius(raw: u32) -> Option<f32> {
+    let c = (raw as f32 / 10.0) - 273.15;
+    (c.is_finite() && (15.0..=115.0).contains(&c)).then_some((c * 10.0).round() / 10.0)
+}
+
+/// Enumerates all plausible `root\WMI\MSAcpi_ThermalZoneTemperature` entries for diagnostics & fallback.
+pub fn query_acpi_thermal_zones() -> Vec<AcpiThermalZoneEntry> {
+    let Ok(wmi) = WmiConnection::connect(r"root\WMI") else {
+        return Vec::new();
+    };
+    let Ok(rows) =
+        wmi.query("SELECT InstanceName, CurrentTemperature FROM MSAcpi_ThermalZoneTemperature")
+    else {
+        return Vec::new();
+    };
+    rows.into_iter()
+        .filter_map(|row| {
+            let raw = get_u32(&row, "CurrentTemperature")?;
+            let temp_c = decikelvin_to_celsius(raw)?;
+            let instance_name = get_string(&row, "InstanceName").unwrap_or_default();
+            Some(AcpiThermalZoneEntry {
+                instance_name,
+                temp_c,
+            })
+        })
+        .collect()
+}
+
 pub fn check_hp_wmi_classes() -> (bool, bool) {
     match WmiConnection::connect(r"root\WMI") {
         Ok(wmi) => (wmi.class_exists("hpqBIntM"), wmi.class_exists("hpqBEvnt")),
@@ -333,5 +379,13 @@ mod tests {
         assert!(!decode_hiberboot_dword(0));
         assert!(decode_hiberboot_dword(1));
         assert!(decode_hiberboot_dword(2));
+    }
+
+    #[test]
+    fn converts_acpi_decikelvin_to_celsius_within_bounds() {
+        assert_eq!(decikelvin_to_celsius(3232), Some(50.1));
+        assert_eq!(decikelvin_to_celsius(0), None);
+        assert_eq!(decikelvin_to_celsius(2732), None); // 0°C rejected
+        assert_eq!(decikelvin_to_celsius(4500), None); // 176.9°C rejected
     }
 }

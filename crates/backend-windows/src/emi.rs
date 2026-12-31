@@ -156,6 +156,10 @@ pub struct CpuEmiReader {
     handle: HANDLE,
     channel_count: usize,
     target_channel: usize,
+    version: u16,
+    channels_summary: String,
+    discovered_channels: Vec<String>,
+    has_package_channel: bool,
     meas_buf: Vec<EmiChannelMeasurementData>,
     last_sample: Option<EmiChannelMeasurementData>,
     last_watts: Option<f32>,
@@ -182,18 +186,43 @@ impl CpuEmiReader {
             return None;
         }
 
-        let mut fallback: Option<Self> = None;
+        let mut all_channels = Vec::new();
+        let mut selected: Option<Self> = None;
         for path_w in paths {
             if let Some(reader) = Self::try_open_path(&path_w) {
-                if reader.channel_count > 1 {
-                    return Some(reader);
-                }
-                if fallback.is_none() {
-                    fallback = Some(reader);
+                all_channels.extend(reader.discovered_channels.iter().cloned());
+                let better = match &selected {
+                    None => true,
+                    Some(cur) => {
+                        (reader.has_package_channel && !cur.has_package_channel)
+                            || (reader.has_package_channel == cur.has_package_channel
+                                && reader.channel_count > cur.channel_count)
+                    }
+                };
+                if better {
+                    selected = Some(reader);
                 }
             }
         }
-        fallback
+        if let Some(mut chosen) = selected {
+            all_channels.sort();
+            all_channels.dedup();
+            chosen.discovered_channels = all_channels;
+            tracing::info!(
+                version = chosen.version,
+                channel_count = chosen.channel_count,
+                target_channel = chosen.target_channel,
+                channels = %chosen.channels_summary,
+                discovered_total = chosen.discovered_channels.len(),
+                "Initialized Windows Energy Meter Interface (EMI) for CPU power"
+            );
+            return Some(chosen);
+        }
+        None
+    }
+
+    pub fn discovered_channels_summary(&self) -> &[String] {
+        &self.discovered_channels
     }
 
     fn try_open_path(path_w: &[u16]) -> Option<Self> {
@@ -224,54 +253,70 @@ impl CpuEmiReader {
             }
         };
 
-        let (channel_count, target_channel, channels_summary) = if version == EMI_VERSION_V2 {
-            let meta_size = ioctl_get_metadata_size(handle).unwrap_or(0) as usize;
-            if !(68..=65536).contains(&meta_size) {
-                unsafe {
-                    let _ = CloseHandle(handle);
+        let (channel_count, target_channel, channels_summary, discovered_channels, has_pkg) =
+            if version == EMI_VERSION_V2 {
+                let meta_size = ioctl_get_metadata_size(handle).unwrap_or(0) as usize;
+                if !(68..=65536).contains(&meta_size) {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    return None;
                 }
-                return None;
-            }
-            let mut meta_buf = vec![0u8; meta_size];
-            let Some(meta_len) = ioctl_get_metadata(handle, &mut meta_buf) else {
+                let mut meta_buf = vec![0u8; meta_size];
+                let Some(meta_len) = ioctl_get_metadata(handle, &mut meta_buf) else {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    return None;
+                };
+                meta_buf.truncate(meta_len);
+                let channels = parse_emi_v2_channels(&meta_buf);
+                if channels.is_empty() {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    return None;
+                }
+                let Some(target) = select_cpu_package_channel(&channels) else {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    return None;
+                };
+                let has_pkg = channels.iter().any(|c| {
+                    let up = c.name.to_ascii_uppercase();
+                    up.contains("PKG") || up.contains("PACKAGE")
+                });
+                let names: Vec<String> = channels.iter().map(|c| c.name.clone()).collect();
+                let summary = channels
+                    .iter()
+                    .map(|c| format!("[{}:{}]", c.index, c.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (channels.len(), target, summary, names, has_pkg)
+            } else if version == EMI_VERSION_V1 {
+                (
+                    1usize,
+                    0usize,
+                    "[0:V1]".to_string(),
+                    vec!["V1".to_string()],
+                    false,
+                )
+            } else {
                 unsafe {
                     let _ = CloseHandle(handle);
                 }
                 return None;
             };
-            meta_buf.truncate(meta_len);
-            let channels = parse_emi_v2_channels(&meta_buf);
-            if channels.is_empty() {
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
-                return None;
-            }
-            let Some(target) = select_cpu_package_channel(&channels) else {
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
-                return None;
-            };
-            let summary = channels
-                .iter()
-                .map(|c| format!("[{}:{}]", c.index, c.name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            (channels.len(), target, summary)
-        } else if version == EMI_VERSION_V1 {
-            (1usize, 0usize, "[0:V1]".to_string())
-        } else {
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
-            return None;
-        };
 
         let mut reader = Self {
             handle,
             channel_count,
             target_channel,
+            version,
+            channels_summary: channels_summary.clone(),
+            discovered_channels,
+            has_package_channel: has_pkg,
             meas_buf: vec![EmiChannelMeasurementData::default(); channel_count],
             last_sample: None,
             last_watts: None,
@@ -280,12 +325,13 @@ impl CpuEmiReader {
         // Prime initial measurement so the very next telemetry read can produce Watts cleanly.
         let _ = reader.sample_cpu_power_w();
 
-        tracing::info!(
+        tracing::debug!(
             version,
             channel_count,
             target_channel,
+            has_pkg,
             channels = %channels_summary,
-            "Initialized Windows Energy Meter Interface (EMI) for CPU power"
+            "Discovered Windows EMI candidate interface"
         );
         Some(reader)
     }
