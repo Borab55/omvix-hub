@@ -251,17 +251,32 @@ impl HpWmiBios {
 
         let out_params = self
             .conn
-            .exec_method_bstr(&self.instance_relpath_bstr, method_name, Some(&in_params))?
+            .exec_method_bstr(&self.instance_relpath_bstr, method_name, Some(&in_params))
+            .map_err(|err| {
+                OmvixError::WmiUnavailable(format!(
+                    "HP WMI cmd=0x{command:X} type=0x{command_type:X} in_len={} out={method_name} failed: {err}",
+                    payload.len()
+                ))
+            })?
             .ok_or_else(|| {
-                OmvixError::WmiUnavailable(format!("{method_name} returned no OutParams"))
+                OmvixError::WmiUnavailable(format!(
+                    "HP WMI cmd=0x{command:X} type=0x{command_type:X} in_len={} out={method_name} returned no OutParams",
+                    payload.len()
+                ))
             })?;
 
         let out_data = get_object(&out_params, "OutData").ok_or_else(|| {
-            OmvixError::WmiUnavailable(format!("{method_name} OutParams missing OutData"))
+            OmvixError::WmiUnavailable(format!(
+                "HP WMI cmd=0x{command:X} type=0x{command_type:X} in_len={} out={method_name} OutParams missing OutData",
+                payload.len()
+            ))
         })?;
 
         let return_code = get_u32(&out_data, "rwReturnCode").ok_or_else(|| {
-            OmvixError::WmiUnavailable(format!("{method_name} OutData missing rwReturnCode"))
+            OmvixError::WmiUnavailable(format!(
+                "HP WMI cmd=0x{command:X} type=0x{command_type:X} in_len={} out={method_name} OutData missing rwReturnCode",
+                payload.len()
+            ))
         })?;
         let data = get_u8_array(&out_data, "Data").unwrap_or_default();
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -301,6 +316,7 @@ impl HpWmiBios {
             ("GpuPowerGet", 0x20008, 0x22, OutputSize::Size4),
             ("ChassisTempGet_23", 0x20008, 0x23, OutputSize::Size4),
             ("ThermalTempGet_01", 0x20008, 0x01, OutputSize::Size4),
+            ("ThermalProfileGet_0B", 0x20008, 0x0B, OutputSize::Size4),
             ("KeyboardType", 0x20009, 0x01, OutputSize::Size4),
             ("KeyboardColorTable", 0x20009, 0x02, OutputSize::Size128),
             ("KeyboardBacklightGet", 0x20009, 0x04, OutputSize::Size4),
@@ -356,6 +372,62 @@ impl HpWmiBios {
     }
 }
 
+fn parse_hex_bytes(data_hex: &str) -> Vec<u8> {
+    data_hex
+        .split_whitespace()
+        .filter_map(|h| u8::from_str_radix(h, 16).ok())
+        .collect()
+}
+
+/// Derives structured [`omvix_core::HardwareCapabilities`] from read-only WMI probes.
+pub fn build_capabilities_from_probes(
+    probes: &[WmiProbeEntry],
+) -> omvix_core::HardwareCapabilities {
+    let mut caps = omvix_core::HardwareCapabilities::default();
+    for p in probes {
+        let bytes = if p.success {
+            parse_hex_bytes(&p.data_hex)
+        } else {
+            Vec::new()
+        };
+        match (p.command, p.command_type) {
+            (0x20008, 0x28) if p.success => {
+                let (b0, tpv) = omvix_core::boards::decode_system_design_data(&bytes);
+                caps.system_design_byte0 = b0;
+                caps.thermal_policy_version = tpv;
+            }
+            (0x20008, 0x2C) if p.success => {
+                if let Some(&b0) = bytes.first() {
+                    caps.fan_types = omvix_core::boards::decode_fan_type_byte(b0);
+                }
+            }
+            (0x20008, 0x2F) if p.success && !bytes.is_empty() => {
+                caps.fan_count = Some((bytes[0] as usize).clamp(1, 4));
+                caps.fan_max_levels = HpWmiBios::parse_max_fan_levels_from_table(&bytes);
+            }
+            (0x20008, 0x52) => {
+                if p.success {
+                    caps.mux_supported = Some(true);
+                } else if p.return_code == Some(3) {
+                    caps.mux_supported = Some(false);
+                }
+            }
+            (0x20008, 0x23) if p.success => {
+                caps.chassis_sensor_0x23_valid =
+                    bytes.first().copied().map(|t| (15..=115).contains(&t));
+            }
+            (0x00001, 0x2B) => {
+                caps.battery_0x2b_supported = Some(p.success);
+            }
+            (0x20009, 0x01) if p.success => {
+                caps.keyboard_type_raw = bytes.first().copied();
+            }
+            _ => {}
+        }
+    }
+    caps
+}
+
 pub fn describe_wmi_return_code(rc: u32) -> String {
     match rc {
         0 => "OK".to_string(),
@@ -407,5 +479,47 @@ mod tests {
             HpWmiBios::parse_max_fan_levels_from_table(&bytes),
             vec![0x3A, 0x3D]
         );
+    }
+
+    #[test]
+    fn builds_capabilities_from_8a3e_probe_snapshot() {
+        let mk =
+            |name: &str, cmd: u32, ty: u32, ok: bool, rc: Option<u32>, hex: &str| WmiProbeEntry {
+                name: name.to_string(),
+                command: cmd,
+                command_type: ty,
+                output_size: 4,
+                success: ok,
+                return_code: rc,
+                data_hex: hex.to_string(),
+                error: None,
+                elapsed_ms: 10,
+            };
+        let probes = vec![
+            mk("SystemDesignData", 0x20008, 0x28, true, Some(0), "96 00 00 00"),
+            mk("FanTypeGet", 0x20008, 0x2C, true, Some(0), "21 00 00 00"),
+            mk(
+                "FanTableGet",
+                0x20008,
+                0x2F,
+                true,
+                Some(0),
+                "02 0E 17 00 19 18 16 1A 19 17 1C 1B 19 1E 1D 1A 20 1F 1D 22 21 1E 24 24 22 26 27 25 28 2A 28 2A 2E 2C 2C 31 2E 2E 36 33 30 3A 37 32",
+            ),
+            mk("GpuModeGet_New", 0x20008, 0x52, false, Some(3), "00 00 00 00"),
+            mk("ChassisTempGet_23", 0x20008, 0x23, true, Some(0), "00 00 00 00"),
+            mk("KeyboardType", 0x20009, 0x01, true, Some(0), "06 32 00 00"),
+            mk("BatteryChargeControlGet_Std", 0x00001, 0x2B, true, Some(0), "02 FF 01 00"),
+        ];
+        let caps = build_capabilities_from_probes(&probes);
+        assert_eq!(caps.system_design_byte0, Some(0x96));
+        assert_eq!(caps.thermal_policy_version, Some(0x00));
+        assert_eq!(caps.fan_types, vec!["CPU", "GPU"]);
+        assert_eq!(caps.fan_count, Some(2));
+        assert_eq!(caps.fan_max_levels, vec![0x3A, 0x37]);
+        assert_eq!(caps.mux_supported, Some(false));
+        assert_eq!(caps.chassis_sensor_0x23_valid, Some(false));
+        assert_eq!(caps.keyboard_type_raw, Some(0x06));
+        assert_eq!(caps.battery_0x2b_supported, Some(true));
     }
 }

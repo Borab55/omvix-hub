@@ -46,6 +46,46 @@ pub const PAWNIO_MODULES_ZIP_SHA256: &str =
     "09698897ce19b92f1043a2e322cfcf0b1fe823e0b576971b178a65244fb0af9d";
 pub const INTEL_MSR_BIN_SHA256: &str =
     "30a5a302283de1e080dfee99e686eca91d7e53e911095cb91a320fb961f1ce12";
+pub const AMD_FAMILY17_BIN_SHA256: &str =
+    "dae74615761b78bdf064dfb3e136252ddcc6fc727d88f14738d0e5800d427a91";
+pub const AMD_SMN_THM_TCON_CUR_TMP: u32 = 0x0005_9800;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuVendor {
+    Intel,
+    Amd,
+    Other,
+}
+
+/// Detects the x86/x86_64 CPU vendor via `CPUID(0)` without touching WMI or drivers.
+pub fn detect_cpu_vendor() -> CpuVendor {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let res = std::arch::x86_64::__cpuid(0);
+        let mut bytes = [0u8; 12];
+        bytes[0..4].copy_from_slice(&res.ebx.to_le_bytes());
+        bytes[4..8].copy_from_slice(&res.edx.to_le_bytes());
+        bytes[8..12].copy_from_slice(&res.ecx.to_le_bytes());
+        match &bytes {
+            b"GenuineIntel" => CpuVendor::Intel,
+            b"AuthenticAMD" => CpuVendor::Amd,
+            _ => CpuVendor::Other,
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        CpuVendor::Other
+    }
+}
+
+/// Decodes AMD Zen Family 17h–1Ah `THM_TCON_CUR_TMP` (`0x00059800`) into `Tctl` °C.
+/// Aligned with Linux `k10temp.c` (`bits 31:21 * 0.125°C`, minus `49.0°C` if `range_sel` bit 19 is set).
+pub fn decode_amd_tctl_temp(raw_cur_tmp: u32) -> Option<f32> {
+    let steps = (raw_cur_tmp >> 21) & 0x7FF;
+    let range_sel = ((raw_cur_tmp >> 19) & 1) != 0;
+    let temp = (steps as f32 * 0.125) - if range_sel { 49.0 } else { 0.0 };
+    (5.0..=115.0).contains(&temp).then_some(temp)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignerCheckResult {
@@ -141,9 +181,10 @@ pub fn is_pawnio_driver_installed() -> bool {
     pf_pawnio.join("PawnIOUtil.exe").exists()
 }
 
-/// Returns true when a verified `IntelMSR.bin` PawnIO module is present.
+/// Returns true when a verified `IntelMSR.bin` or `AMDFamily17.bin` PawnIO module is present.
 pub fn has_intel_msr_module() -> bool {
-    find_intel_msr_module().is_some()
+    find_named_module("IntelMSR.bin", INTEL_MSR_BIN_SHA256).is_some()
+        || find_named_module("AMDFamily17.bin", AMD_FAMILY17_BIN_SHA256).is_some()
 }
 
 /// Downloads and verifies pinned PawnIO (`2.2.0`) + `PawnIO.Modules` (`0.2.12`) with SHA-256 and
@@ -291,6 +332,17 @@ try {
             "Post-install IntelMSR.bin SHA-256 verification failed: {digest}"
         )));
     }
+    let amd_path = dir.join("AMDFamily17.bin");
+    if amd_path.exists() {
+        let amd_blob = fs::read(&amd_path)?;
+        let amd_digest = sha256_hex(&amd_blob);
+        if amd_digest != AMD_FAMILY17_BIN_SHA256 {
+            let _ = fs::remove_file(&amd_path);
+            return Err(OmvixError::DriverRequired(format!(
+                "Post-install AMDFamily17.bin SHA-256 verification failed: {amd_digest}"
+            )));
+        }
+    }
 
     let needs_reboot = stdout.contains("REBOOT=True");
     tracing::info!(
@@ -370,10 +422,6 @@ fn read_verified_module_with_sha(path: &Path, expected_sha256: &str) -> Option<V
     }
 }
 
-fn read_verified_module(path: &Path) -> Option<Vec<u8>> {
-    read_verified_module_with_sha(path, INTEL_MSR_BIN_SHA256)
-}
-
 fn try_migrate_legacy_module(bytes: &[u8], target: &Path) -> bool {
     if !is_process_elevated() {
         return false;
@@ -405,17 +453,17 @@ fn try_migrate_legacy_module(bytes: &[u8], target: &Path) -> bool {
     true
 }
 
-fn find_intel_msr_module_bytes() -> Option<(PathBuf, Vec<u8>)> {
-    let protected = paths::pawnio_module_dir().join("IntelMSR.bin");
-    if let Some(bytes) = read_verified_module(&protected) {
+fn find_named_module(file_name: &str, expected_sha256: &str) -> Option<(PathBuf, Vec<u8>)> {
+    let protected = paths::pawnio_module_dir().join(file_name);
+    if let Some(bytes) = read_verified_module_with_sha(&protected, expected_sha256) {
         return Some((protected, bytes));
     }
 
     let system_mod = paths::program_files_dir()
         .join("PawnIO")
         .join("modules")
-        .join("IntelMSR.bin");
-    if let Some(bytes) = read_verified_module(&system_mod) {
+        .join(file_name);
+    if let Some(bytes) = read_verified_module_with_sha(&system_mod, expected_sha256) {
         return Some((system_mod, bytes));
     }
 
@@ -425,17 +473,17 @@ fn find_intel_msr_module_bytes() -> Option<(PathBuf, Vec<u8>)> {
             PathBuf::from(local_app_data)
                 .join("OmvixHub")
                 .join("pawnio")
-                .join("IntelMSR.bin"),
+                .join(file_name),
         );
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            legacy_candidates.push(dir.join("pawnio").join("IntelMSR.bin"));
+            legacy_candidates.push(dir.join("pawnio").join(file_name));
         }
     }
 
     for legacy in legacy_candidates {
-        if let Some(bytes) = read_verified_module(&legacy) {
+        if let Some(bytes) = read_verified_module_with_sha(&legacy, expected_sha256) {
             if try_migrate_legacy_module(&bytes, &protected) {
                 return Some((protected, bytes));
             }
@@ -446,14 +494,17 @@ fn find_intel_msr_module_bytes() -> Option<(PathBuf, Vec<u8>)> {
     None
 }
 
-fn find_intel_msr_module() -> Option<PathBuf> {
-    find_intel_msr_module_bytes().map(|(path, _)| path)
+enum PawnIoCpuBackend {
+    Intel { tj_max: i32 },
+    AmdSmn,
 }
 
-/// Pure-Rust Win32 `DeviceIoControl` reader for CPU package die temperature via signed PawnIO + `IntelMSR.bin`.
+/// Pure-Rust Win32 `DeviceIoControl` reader for CPU package die temperature via signed PawnIO:
+/// - Intel (`GenuineIntel`): `IntelMSR.bin` (`MSR 0x1A2` / `0x1B1`)
+/// - AMD (`AuthenticAMD` Family 17h–1Ah): `AMDFamily17.bin` (`ioctl_read_smn(0x00059800)`)
 pub struct PawnIoCpuTempReader {
     handle: HANDLE,
-    tj_max: i32,
+    backend: PawnIoCpuBackend,
     recent: [f32; 3],
     recent_len: usize,
 }
@@ -471,9 +522,19 @@ impl Drop for PawnIoCpuTempReader {
 }
 
 impl PawnIoCpuTempReader {
-    /// Opens `\Device\PawnIO` and loads `IntelMSR.bin` if both driver and verified module exist.
+    /// Opens `\Device\PawnIO` and loads the CPU-vendor-matched verified module (`IntelMSR.bin` or `AMDFamily17.bin`).
     pub fn open() -> Option<Self> {
-        let (module_path, blob) = find_intel_msr_module_bytes()?;
+        let vendor = detect_cpu_vendor();
+        let (module_path, blob, is_amd) = match vendor {
+            CpuVendor::Amd => {
+                let (p, b) = find_named_module("AMDFamily17.bin", AMD_FAMILY17_BIN_SHA256)?;
+                (p, b, true)
+            }
+            _ => {
+                let (p, b) = find_named_module("IntelMSR.bin", INTEL_MSR_BIN_SHA256)?;
+                (p, b, false)
+            }
+        };
 
         let wide_path: Vec<u16> = PAWNIO_DEVICE_PATH
             .encode_utf16()
@@ -514,7 +575,8 @@ impl PawnIoCpuTempReader {
         if !load_ok {
             tracing::debug!(
                 path = %module_path.display(),
-                "PawnIO rejected IntelMSR.bin module load"
+                is_amd,
+                "PawnIO rejected CPU temperature module load"
             );
             unsafe {
                 let _ = CloseHandle(handle);
@@ -522,30 +584,56 @@ impl PawnIoCpuTempReader {
             return None;
         }
 
+        if is_amd {
+            tracing::info!(
+                module = %module_path.display(),
+                "Initialized PawnIO AMDFamily17 CPU Tctl temperature reader"
+            );
+            return Some(Self {
+                handle,
+                backend: PawnIoCpuBackend::AmdSmn,
+                recent: [0.0; 3],
+                recent_len: 0,
+            });
+        }
+
         let mut reader = Self {
             handle,
-            tj_max: 100,
+            backend: PawnIoCpuBackend::Intel { tj_max: 100 },
             recent: [0.0; 3],
             recent_len: 0,
         };
 
-        if let Some(msr_1a2) = reader.read_msr(MSR_IA32_TEMPERATURE_TARGET) {
-            reader.tj_max = decode_intel_tjmax(msr_1a2);
+        if let Some(msr_1a2) = reader.exec_u64_fn(b"ioctl_read_msr", MSR_IA32_TEMPERATURE_TARGET) {
+            reader.backend = PawnIoCpuBackend::Intel {
+                tj_max: decode_intel_tjmax(msr_1a2),
+            };
         }
 
+        let tj_max = match reader.backend {
+            PawnIoCpuBackend::Intel { tj_max } => tj_max,
+            PawnIoCpuBackend::AmdSmn => 100,
+        };
         tracing::info!(
-            tj_max = reader.tj_max,
+            tj_max,
             module = %module_path.display(),
             "Initialized PawnIO IntelMSR CPU die temperature reader"
         );
         Some(reader)
     }
 
-    fn read_msr(&self, msr_addr: u64) -> Option<u64> {
+    pub fn temp_source(&self) -> omvix_core::CpuTempSource {
+        match self.backend {
+            PawnIoCpuBackend::Intel { .. } => omvix_core::CpuTempSource::PawnIoIntel,
+            PawnIoCpuBackend::AmdSmn => omvix_core::CpuTempSource::PawnIoAmd,
+        }
+    }
+
+    fn exec_u64_fn(&self, fn_name: &[u8], arg0: u64) -> Option<u64> {
         let mut in_buf = [0u8; FN_NAME_LEN + 8];
-        let fn_name = b"ioctl_read_msr";
-        in_buf[..fn_name.len()].copy_from_slice(fn_name);
-        in_buf[FN_NAME_LEN..FN_NAME_LEN + 8].copy_from_slice(&msr_addr.to_le_bytes());
+        let copy_len = fn_name.len().min(FN_NAME_LEN);
+        in_buf[..copy_len].copy_from_slice(&fn_name[..copy_len]);
+        in_buf[FN_NAME_LEN..FN_NAME_LEN + 8].copy_from_slice(&arg0.to_le_bytes());
 
         let mut out_buf = [0u8; 8];
         let mut returned = 0u32;
@@ -570,10 +658,56 @@ impl PawnIoCpuTempReader {
         }
     }
 
+    fn read_amd_smn_u32(&self, offset: u32) -> Option<u32> {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+
+        struct MutexGuard(Option<HANDLE>);
+        impl Drop for MutexGuard {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    unsafe {
+                        let _ = ReleaseMutex(h);
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+        }
+
+        let mtx_name = HSTRING::from(r"Global\Access_PCI");
+        let _guard = unsafe { CreateMutexW(None, false, PCWSTR(mtx_name.as_ptr())) }
+            .ok()
+            .and_then(|h| {
+                if h.is_invalid() {
+                    return None;
+                }
+                let rc = unsafe { WaitForSingleObject(h, 50) };
+                if rc == WAIT_OBJECT_0 || rc == WAIT_ABANDONED {
+                    Some(MutexGuard(Some(h)))
+                } else {
+                    unsafe {
+                        let _ = CloseHandle(h);
+                    }
+                    None
+                }
+            });
+        self.exec_u64_fn(b"ioctl_read_smn", u64::from(offset))
+            .map(|v| v as u32)
+    }
+
     /// Reads smoothed CPU package die temperature (°C) using median-of-3 filtering.
     pub fn read_package_temp_c(&mut self) -> Option<f32> {
-        let raw = self.read_msr(MSR_IA32_PACKAGE_THERM_STATUS)?;
-        let temp = decode_intel_package_temp(raw, self.tj_max)?;
+        let temp = match self.backend {
+            PawnIoCpuBackend::Intel { tj_max } => {
+                let raw = self.exec_u64_fn(b"ioctl_read_msr", MSR_IA32_PACKAGE_THERM_STATUS)?;
+                decode_intel_package_temp(raw, tj_max)?
+            }
+            PawnIoCpuBackend::AmdSmn => {
+                let raw = self.read_amd_smn_u32(AMD_SMN_THM_TCON_CUR_TMP)?;
+                decode_amd_tctl_temp(raw)?
+            }
+        };
         if self.recent_len < 3 {
             self.recent[self.recent_len] = temp;
             self.recent_len += 1;
@@ -629,6 +763,19 @@ mod tests {
         assert_eq!(PAWNIO_SETUP_SHA256.len(), 64);
         assert_eq!(PAWNIO_MODULES_ZIP_SHA256.len(), 64);
         assert_eq!(INTEL_MSR_BIN_SHA256.len(), 64);
+        assert_eq!(AMD_FAMILY17_BIN_SHA256.len(), 64);
+    }
+
+    #[test]
+    fn decodes_amd_tctl_temp_standard_and_range_sel() {
+        // 65.0°C = 520 * 0.125 (range_sel = 0)
+        assert_eq!(decode_amd_tctl_temp(520u32 << 21), Some(65.0));
+        // range_sel = 1 -> raw 114.0°C - 49.0°C = 65.0°C (912 * 0.125 = 114.0)
+        let shifted = (912u32 << 21) | (1u32 << 19);
+        assert_eq!(decode_amd_tctl_temp(shifted), Some(65.0));
+        // Out of range values rejected
+        assert_eq!(decode_amd_tctl_temp(0), None);
+        assert_eq!(decode_amd_tctl_temp(1200u32 << 21), None);
     }
 
     #[test]

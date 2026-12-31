@@ -152,10 +152,28 @@ struct EcWmiPollOutcome {
     battery_rate_w: Option<f32>,
     battery_voltage_v: Option<f32>,
     battery_remaining_mwh: Option<u32>,
+    acpi_cpu_temp_c: Option<f32>,
     wmi_bios_err: Option<String>,
     fan_rpm_err: Option<String>,
     chassis_err: Option<String>,
     battery_wmi_err: Option<String>,
+}
+
+/// Selects the best CPU fallback temperature (°C) from ACPI `MSAcpi_ThermalZoneTemperature` rows.
+pub(crate) fn select_acpi_cpu_temp_c(zones: &[(String, u32)]) -> Option<f32> {
+    let mut best_preferred: Option<f32> = None;
+    let mut best_any: Option<f32> = None;
+    for (name, raw_dk) in zones {
+        let Some(temp_c) = crate::system_info::decikelvin_to_celsius(*raw_dk) else {
+            continue;
+        };
+        best_any = Some(best_any.map_or(temp_c, |cur| cur.max(temp_c)));
+        let up = name.to_ascii_uppercase();
+        if up.contains("CPU") || up.contains("THRM") || up.contains("TZ") {
+            best_preferred = Some(best_preferred.map_or(temp_c, |cur| cur.max(temp_c)));
+        }
+    }
+    best_preferred.or(best_any)
 }
 
 struct TelemetryState {
@@ -182,6 +200,8 @@ struct TelemetryState {
     fan_max_rpms: Vec<u32>,
     cached_fan_rpms: Vec<u32>,
     cached_chassis_temp_c: Option<f32>,
+    cached_acpi_cpu_temp_c: Option<f32>,
+    last_cpu_temp_source: omvix_core::CpuTempSource,
     cached_battery_rate_w: Option<f32>,
     cached_battery_voltage_v: Option<f32>,
     cached_battery_remaining_mwh: Option<u32>,
@@ -712,6 +732,8 @@ impl WindowsTelemetryBackend {
                 fan_max_rpms: Vec::new(),
                 cached_fan_rpms: Vec::new(),
                 cached_chassis_temp_c: None,
+                cached_acpi_cpu_temp_c: None,
+                last_cpu_temp_source: omvix_core::CpuTempSource::None,
                 cached_battery_rate_w: None,
                 cached_battery_voltage_v: None,
                 cached_battery_remaining_mwh: None,
@@ -736,6 +758,25 @@ impl WindowsTelemetryBackend {
             .lock()
             .map(|g| g.pawnio.is_some())
             .unwrap_or(false)
+    }
+
+    pub fn cpu_temp_source(&self) -> omvix_core::CpuTempSource {
+        self.state
+            .lock()
+            .map(|g| g.last_cpu_temp_source)
+            .unwrap_or(omvix_core::CpuTempSource::None)
+    }
+
+    pub fn emi_channels_summary(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.emi
+                    .as_ref()
+                    .map(|e| e.discovered_channels_summary().to_vec())
+            })
+            .unwrap_or_default()
     }
 
     fn read_win32_power() -> (Option<bool>, Option<u8>, Option<u32>) {
@@ -764,6 +805,7 @@ impl WindowsTelemetryBackend {
     fn poll_ec_and_wmi_tier(
         cached_fan_count: Option<usize>,
         cached_fan_max_rpms: &[u32],
+        query_acpi_cpu_fallback: bool,
     ) -> EcWmiPollResult {
         let mut fan_count = cached_fan_count;
         let mut fan_max_rpms = cached_fan_max_rpms.to_vec();
@@ -866,9 +908,27 @@ impl WindowsTelemetryBackend {
         let mut battery_rate_w = None;
         let mut battery_voltage_v = None;
         let mut battery_remaining_mwh = None;
+        let mut acpi_cpu_temp_c = None;
         let mut battery_wmi_err = None;
 
         match WmiConnection::with_cached_root_wmi(|wmi| {
+            if query_acpi_cpu_fallback {
+                if let Ok(tz_rows) = wmi.query(
+                    "SELECT InstanceName, CurrentTemperature FROM MSAcpi_ThermalZoneTemperature",
+                ) {
+                    let parsed: Vec<(String, u32)> = tz_rows
+                        .into_iter()
+                        .filter_map(|row| {
+                            let raw = get_u32(&row, "CurrentTemperature")?;
+                            let name = crate::wmi_com::get_string(&row, "InstanceName")
+                                .unwrap_or_default();
+                            Some((name, raw))
+                        })
+                        .collect();
+                    acpi_cpu_temp_c = select_acpi_cpu_temp_c(&parsed);
+                }
+            }
+
             match wmi.query(
                 "SELECT ChargeRate, DischargeRate, Voltage, RemainingCapacity FROM BatteryStatus",
             ) {
@@ -912,6 +972,7 @@ impl WindowsTelemetryBackend {
             battery_rate_w,
             battery_voltage_v,
             battery_remaining_mwh,
+            acpi_cpu_temp_c,
             wmi_bios_err,
             fan_rpm_err,
             chassis_err,
@@ -1068,6 +1129,8 @@ impl WindowsTelemetryBackend {
             cached_max_rpms,
             cached_rpms,
             cached_chassis_temp,
+            cached_acpi_cpu_temp,
+            pawnio_active_for_ec,
             cached_bat_rate,
             cached_bat_v,
             cached_bat_rem,
@@ -1146,14 +1209,27 @@ impl WindowsTelemetryBackend {
 
             let emi_active = guard.emi.is_some();
             let pawnio_active = guard.pawnio.is_some();
+            let pawnio_src = guard
+                .pawnio
+                .as_ref()
+                .map(PawnIoCpuTempReader::temp_source)
+                .unwrap_or(omvix_core::CpuTempSource::None);
             let cpu_power_w = guard.emi.as_mut().and_then(|e| e.sample_cpu_power_w());
-            let cpu_temp_c = guard.pawnio.as_mut().and_then(|p| p.read_package_temp_c());
+            let pawnio_cpu_temp_c = guard.pawnio.as_mut().and_then(|p| p.read_package_temp_c());
+            let (cpu_temp_c, cpu_src) = if let Some(t) = pawnio_cpu_temp_c {
+                (Some(t), pawnio_src)
+            } else if let Some(t) = guard.cached_acpi_cpu_temp_c {
+                (Some(t), omvix_core::CpuTempSource::AcpiThermalZone)
+            } else {
+                (None, omvix_core::CpuTempSource::None)
+            };
+            guard.last_cpu_temp_source = cpu_src;
             guard
                 .sensor_errors
                 .record_emi(emi_active, cpu_power_w.is_some());
             guard
                 .sensor_errors
-                .record_pawnio(pawnio_active, cpu_temp_c.is_some());
+                .record_pawnio(pawnio_active, pawnio_cpu_temp_c.is_some());
 
             let pnp_state = fresh_pnp_state;
             let gpu_out = match pnp_state {
@@ -1299,6 +1375,8 @@ impl WindowsTelemetryBackend {
                 guard.fan_max_rpms.clone(),
                 guard.cached_fan_rpms.clone(),
                 guard.cached_chassis_temp_c,
+                guard.cached_acpi_cpu_temp_c,
+                guard.pawnio.is_some(),
                 guard.cached_battery_rate_w,
                 guard.cached_battery_voltage_v,
                 guard.cached_battery_remaining_mwh,
@@ -1308,6 +1386,7 @@ impl WindowsTelemetryBackend {
         let (ac_connected, battery_pct, win_lifetime_min) = Self::read_win32_power();
 
         let (
+            acpi_fallback_now,
             fan_rpms,
             fan_max_rpms,
             chassis_temp_c,
@@ -1315,7 +1394,8 @@ impl WindowsTelemetryBackend {
             battery_voltage_v,
             battery_remaining_mwh,
         ) = if need_ec_poll {
-            let outcome = Self::poll_ec_and_wmi_tier(cached_fc, &cached_max_rpms);
+            let outcome =
+                Self::poll_ec_and_wmi_tier(cached_fc, &cached_max_rpms, !pawnio_active_for_ec);
 
             if let Ok(mut guard) = self.state.lock() {
                 guard.last_ec_poll = Some(Instant::now());
@@ -1345,6 +1425,9 @@ impl WindowsTelemetryBackend {
                 if outcome.chassis_temp_c.is_some() {
                     guard.cached_chassis_temp_c = outcome.chassis_temp_c;
                 }
+                if !pawnio_active_for_ec {
+                    guard.cached_acpi_cpu_temp_c = outcome.acpi_cpu_temp_c;
+                }
                 if outcome.battery_rate_w.is_some() {
                     guard.cached_battery_rate_w = outcome.battery_rate_w;
                 }
@@ -1357,6 +1440,7 @@ impl WindowsTelemetryBackend {
             }
 
             (
+                outcome.acpi_cpu_temp_c.or(cached_acpi_cpu_temp),
                 if outcome.fan_rpms.is_empty() {
                     cached_rpms
                 } else {
@@ -1374,6 +1458,7 @@ impl WindowsTelemetryBackend {
             )
         } else {
             (
+                cached_acpi_cpu_temp,
                 cached_rpms,
                 cached_max_rpms,
                 cached_chassis_temp,
@@ -1382,6 +1467,7 @@ impl WindowsTelemetryBackend {
                 cached_bat_rem,
             )
         };
+        let cpu_temp_c = cpu_temp_c.or(acpi_fallback_now);
 
         let battery_time_remaining_min = win_lifetime_min.or_else(|| {
             if ac_connected == Some(false) {
@@ -1756,5 +1842,20 @@ mod tests {
             SensorErrorTracker::update_slot(&mut slot, Ok(())),
             SensorTransition::NoChange
         );
+    }
+
+    #[test]
+    fn select_acpi_cpu_temp_prefers_named_zones_and_ignores_invalid() {
+        let zones = vec![
+            ("ACPI\\ThermalZone\\TZ00_0".to_string(), 3252), // 52.1°C
+            ("ACPI\\ThermalZone\\BAD".to_string(), 2732),    // 0°C ignored
+            ("ACPI\\ThermalZone\\CPUZ_0".to_string(), 3372), // 64.1°C
+        ];
+        assert_eq!(select_acpi_cpu_temp_c(&zones), Some(64.1));
+        assert_eq!(
+            select_acpi_cpu_temp_c(&[("OTHER".to_string(), 3200)]),
+            Some(46.9)
+        );
+        assert_eq!(select_acpi_cpu_temp_c(&[("ZERO".to_string(), 0)]), None);
     }
 }

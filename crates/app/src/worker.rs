@@ -165,6 +165,7 @@ pub struct SharedState {
     pub battery_health_history: Vec<BatteryHealthRecord>,
     pub update_status: UpdateUiStatus,
     pub pending_update_relaunch: Option<PathBuf>,
+    pub wgpu_adapter_summary: Option<String>,
     pub last_toast: Option<(String, bool, Instant)>,
 }
 
@@ -240,6 +241,7 @@ impl Default for SharedState {
             battery_health_history: Vec::new(),
             update_status: UpdateUiStatus::Idle,
             pending_update_relaunch: None,
+            wgpu_adapter_summary: None,
             last_toast: None,
         }
     }
@@ -729,6 +731,14 @@ trait WorkerTelemetryBackend: TelemetryBackend {
     fn reload_pawnio(&self) -> bool {
         false
     }
+
+    fn cpu_temp_source(&self) -> omvix_core::CpuTempSource {
+        omvix_core::CpuTempSource::None
+    }
+
+    fn emi_channels_summary(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 trait WorkerTuningBackend: CpuTuningBackend {
@@ -824,6 +834,14 @@ impl WorkerTelemetryBackend for WindowsTelemetryBackend {
 
     fn reload_pawnio(&self) -> bool {
         WindowsTelemetryBackend::reload_pawnio(self)
+    }
+
+    fn cpu_temp_source(&self) -> omvix_core::CpuTempSource {
+        WindowsTelemetryBackend::cpu_temp_source(self)
+    }
+
+    fn emi_channels_summary(&self) -> Vec<String> {
+        WindowsTelemetryBackend::emi_channels_summary(self)
     }
 }
 
@@ -1785,6 +1803,16 @@ impl WorkerEngine {
                             (wmi_hpqbintm_available, Some(err.to_string()), Vec::new())
                         }
                     };
+                let capabilities = Some(omvix_windows::wmi_bios::build_capabilities_from_probes(
+                    &probes,
+                ));
+                let acpi_thermal_zones = system_info::query_acpi_thermal_zones();
+                let resolved_thermal_scheme = omvix_core::thermal::resolve_scheme_with_capabilities(
+                    &identity.board_id,
+                    &identity.model,
+                    &identity.system_family,
+                    capabilities.as_ref().and_then(|c| c.thermal_policy_version),
+                );
                 DiagnosticReport {
                     generated_at: chrono::Utc::now(),
                     app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1796,6 +1824,9 @@ impl WorkerEngine {
                     wmi_error,
                     conflict_services: phase3_conflicts,
                     probes,
+                    capabilities,
+                    acpi_thermal_zones,
+                    resolved_thermal_scheme,
                 }
             });
             if let Ok(mut st) = self.state.lock() {
@@ -1860,11 +1891,21 @@ impl WorkerEngine {
         let eff_guard_mode = combined_fan_guard_mode(eff_cpu_mode, eff_gpu_mode);
         let has_any_temp =
             snap.cpu_temp_c.is_some() || snap.gpu_temp_c.is_some() || snap.chassis_temp_c.is_some();
+        let needs_fan_sensor_protection =
+            eff_guard_mode != FanMode::Auto || self.thermal_guard.is_active();
+        if !needs_fan_sensor_protection {
+            if self.sensor_loss_guard.is_active() {
+                if let Ok(mut st) = self.state.lock() {
+                    st.sensor_loss_active = false;
+                }
+            }
+            self.sensor_loss_guard.reset();
+        }
         let cool_hint = self.current_allow_zero_rpm(&snap);
         let link_fans =
             self.cfg.thermal_fan.link_cpu_gpu_fans || self.active_curve_override.is_some();
         let (restore_hw_mode, restore_cpu_pct, restore_gpu_pct) =
-            if self.sensor_loss_guard.is_active() && has_any_temp {
+            if needs_fan_sensor_protection && self.sensor_loss_guard.is_active() && has_any_temp {
                 let active_cpu_curve = self
                     .active_curve_override
                     .as_ref()
@@ -1886,7 +1927,7 @@ impl WorkerEngine {
             } else {
                 (eff_guard_mode, None, None)
             };
-        let (sl_dec, _) = {
+        let (sl_dec, _) = if needs_fan_sensor_protection {
             let thermal_be = &self.backends.thermal;
             let crash_guard = &self.crash_guard;
             let crash_guard_path = &self.crash_guard_path;
@@ -1906,6 +1947,8 @@ impl WorkerEngine {
                     thermal_be.set_dual_fan_mode_with_cool_hint(m, cpu_pct, gpu_pct, cool)
                 },
             )
+        } else {
+            (SensorLossDecision::NoChange, false)
         };
         match sl_dec {
             SensorLossDecision::EngageAutoFallback => {
@@ -4083,6 +4126,8 @@ impl WorkerEngine {
                         128 * 1024,
                     ),
                 ];
+                let cpu_temp_source = self.backends.telemetry.cpu_temp_source();
+                let emi_channels = self.backends.telemetry.emi_channels_summary();
                 let runtime_summary_json = self.state.lock().ok().map(|st| {
                     let recent_history: Vec<_> = st
                         .change_history
@@ -4099,6 +4144,12 @@ impl WorkerEngine {
                         })
                         .collect();
                     let copy = &st.installed_copy_status;
+                    let resolved_thermal_scheme =
+                        st.diagnostics.as_ref().map(|d| d.resolved_thermal_scheme);
+                    let capabilities = st
+                        .diagnostics
+                        .as_ref()
+                        .and_then(|d| d.capabilities.as_ref());
                     let summary = serde_json::json!({
                         "app_version": env!("CARGO_PKG_VERSION"),
                         "runtime_mode": copy.runtime_mode,
@@ -4117,6 +4168,17 @@ impl WorkerEngine {
                         "thermal_guard_active": st.thermal_guard_active,
                         "sensor_loss_active": st.sensor_loss_active,
                         "pawnio_cpu_active": st.pawnio_cpu_active,
+                        "cpu_temp_source": cpu_temp_source,
+                        "emi_channels": emi_channels,
+                        "wgpu_adapter_summary": st.wgpu_adapter_summary,
+                        "resolved_thermal_scheme": resolved_thermal_scheme,
+                        "detected_keyboard_type": st.keyboard_type,
+                        "detected_gpu_mode": st.gpu_mode,
+                        "display_mode": st.display_mode,
+                        "cpu_boost": st.cpu_boost,
+                        "active_win_power_mode": st.active_win_power_mode,
+                        "battery_status": st.battery_status,
+                        "capabilities": capabilities,
                         "board_id": st.board_id,
                         "board_known": st.board_known,
                         "bios_writes_allowed": st.bios_writes_allowed,

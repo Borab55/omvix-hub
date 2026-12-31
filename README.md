@@ -10,6 +10,7 @@
 ## İçindekiler
 
 - [Öne Çıkan Özellikler](#öne-çıkan-özellikler)
+- [Desteklenen Cihazlar ve Uyumluluk Tablosu](docs/COMPATIBILITY.md)
 - [Kurulum ve İlk Çalıştırma (Nasıl Kullanılır?)](#kurulum-ve-i̇lk-çalıştırma-nasıl-kullanılır)
 - [Ana Kokpit ve Yan Çekmece (Drawer) Rehberi](#ana-kokpit-ve-yan-çekmece-drawer-rehberi)
 - [Sistem Mimarisi ve Güvenlik Akışı](#sistem-mimarisi-ve-güvenlik-akışı)

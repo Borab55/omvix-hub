@@ -8,6 +8,13 @@
 diagnostics-*.json
 probe-*.json
 
+# Local user support bundles & private diagnostic dumps (NEVER commit)
+support-bundles/*
+!support-bundles/README.md
+omvix-support-*.zip
+omvix-diagnostics*.json
+omvix-telemetry*.csv
+
 # OS & Editor files
 .DS_Store
 Thumbs.db
